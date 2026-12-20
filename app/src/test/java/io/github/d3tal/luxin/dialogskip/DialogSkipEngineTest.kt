@@ -1,6 +1,9 @@
 package io.github.d3tal.luxin.dialogskip
 
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetrics
+import io.github.d3tal.luxin.dialogskip.macro.DefaultPresets
+import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
@@ -262,6 +265,30 @@ class DialogSkipEngineTest {
         val keepRes = DialogueHudDetector.detectFromRoi(pixels, 0, 0, roiW, roiH, fullW, fullH, startMode = false)
         assertFalse("2 companions without Play should not false-start", startRes.dialogueDetected)
         assertTrue("2 companions should keep an already-active unvoiced dialogue going", keepRes.dialogueDetected)
+    }
+
+    @Test
+    fun defaultDailyRoutePresetHasValidRelativeCoordsAndRoundTripsJson() {
+        val preset = DefaultPresets.dailyRoutePreset()
+        assertTrue(preset.steps.size >= 30)
+        assertTrue(preset.steps.any { it.type == StepType.TAP })
+        assertTrue(preset.steps.any { it.type == StepType.SWIPE && it.holdEndMs > 0 })
+        assertTrue(preset.steps.any { it.type == StepType.SWIPE && it.holdEndMs == 0 })
+
+        for (step in preset.steps) {
+            assertTrue("x1 out of range in ${step.label}", step.x1 in 0.02f..0.98f)
+            assertTrue("y1 out of range in ${step.label}", step.y1 in 0.02f..0.98f)
+            assertTrue("x2 out of range in ${step.label}", step.x2 in 0.02f..0.98f)
+            assertTrue("y2 out of range in ${step.label}", step.y2 in 0.02f..0.98f)
+        }
+
+        val json = MacroStore.serializeStorageJson(listOf(preset), preset.id)
+        val (restoredList, restoredSelected) = MacroStore.parseStorageJson(json)
+        assertEquals(preset.id, restoredSelected)
+        assertEquals(1, restoredList.size)
+        assertEquals(preset.name, restoredList.first().name)
+        assertEquals(preset.steps.size, restoredList.first().steps.size)
+        assertEquals(preset.steps[7].holdEndMs, restoredList.first().steps[7].holdEndMs)
     }
 
     private fun drawInvertedChevron(

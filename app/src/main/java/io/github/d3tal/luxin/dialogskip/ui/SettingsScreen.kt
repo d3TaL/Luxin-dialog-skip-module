@@ -31,13 +31,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,6 +50,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
+import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import kotlinx.coroutines.launch
@@ -70,23 +76,37 @@ private val LuxinDarkColors = darkColorScheme(
 @Composable
 fun SettingsScreen(
     prefs: ModulePrefs,
+    initialTab: Int,
     a11yEnabledInSystem: Boolean,
     a11yConnected: Boolean,
     canTakeScreenshot: Boolean,
     engineState: EngineState,
     overlayPermGranted: Boolean,
     overlayRunning: Boolean,
+    presets: List<MacroPreset>,
+    selectedPresetId: String?,
+    macroProgress: MacroProgress?,
     onOpenA11ySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onStartOverlay: () -> Unit,
     onStopOverlay: () -> Unit,
+    onRunPreset: (MacroPreset) -> Unit,
+    onStopPreset: () -> Unit,
+    onLaunchStepPicker: (presetId: String, isSwipe: Boolean) -> Unit,
+    onCopyPresetJson: (MacroPreset) -> Unit,
+    onImportPresetJson: () -> Unit,
     onExportLogs: () -> Unit,
     onCopyLogs: () -> Unit,
     onClearLogs: () -> Unit,
 ) {
     val settings by prefs.settingsFlow.collectAsState(initial = ModulePrefs.defaultSettings())
     val scope = rememberCoroutineScope()
+    var selectedTab by remember { mutableIntStateOf(initialTab) }
     var showSupport by remember { mutableStateOf(false) }
+
+    LaunchedEffect(initialTab) {
+        selectedTab = initialTab
+    }
 
     val needA11ySetup = !(a11yEnabledInSystem && a11yConnected)
     val needAutoRefresh = a11yConnected && settings.autoDetectDialogue && !canTakeScreenshot
@@ -94,249 +114,296 @@ fun SettingsScreen(
     MaterialTheme(colorScheme = LuxinDarkColors) {
         Scaffold(
             topBar = {
-                TopAppBar(title = { Text("Luxin Tap") })
+                Column {
+                    TopAppBar(title = { Text("Luxin Tap") })
+                    TabRow(selectedTabIndex = selectedTab) {
+                        Tab(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            text = { Text("Автоклик") },
+                        )
+                        Tab(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            text = { Text("Пресеты") },
+                        )
+                    }
+                }
             },
         ) { padding ->
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                // Show permission cards ONLY when something actually needs attention
-                if (needA11ySetup || needAutoRefresh) {
-                    PermissionBanner(
-                        title = if (needA11ySetup) "Доступ к нажатиям" else "Обновите доступ для «Авто»",
-                        body = if (needA11ySetup) {
-                            "Включите «Luxin Tap» в разделе Спец. возможности, чтобы автонажатие заработало."
-                        } else {
-                            "Выключите и снова включите «Luxin Tap» в Спец. возможностях 1 раз."
-                        },
-                        actionLabel = "Открыть настройки",
-                        onAction = onOpenA11ySettings,
+                if (selectedTab == 1) {
+                    if (needA11ySetup) {
+                        PermissionBanner(
+                            title = "Доступ к нажатиям",
+                            body = "Включите «Luxin Tap» в разделе Спец. возможности, чтобы запускать пресеты.",
+                            actionLabel = "Открыть настройки",
+                            onAction = onOpenA11ySettings,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    PresetsTabContent(
+                        presets = presets,
+                        selectedPresetId = selectedPresetId,
+                        a11yConnected = a11yConnected,
+                        overlayPermGranted = overlayPermGranted,
+                        macroProgress = macroProgress,
+                        onRunPreset = onRunPreset,
+                        onStopPreset = onStopPreset,
+                        onLaunchStepPicker = onLaunchStepPicker,
+                        onCopyPresetJson = onCopyPresetJson,
+                        onImportPresetJson = onImportPresetJson,
                     )
+                    return@Column
                 }
 
-                if (!overlayPermGranted) {
-                    PermissionBanner(
-                        title = "Поверх других приложений",
-                        body = "Разрешите отображение поверх окон, чтобы пользоваться плавающей кнопкой.",
-                        actionLabel = "Разрешить",
-                        onAction = onOpenOverlaySettings,
-                    )
-                }
-
-                // 1. Mode Card: Выкл / Авто / Вкл
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Режим работы", style = MaterialTheme.typography.titleMedium)
-                        val isOff = !settings.enabled
-                        val isAuto = settings.enabled && settings.autoDetectDialogue
-                        val isManual = settings.enabled && !settings.autoDetectDialogue
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            ModeButton(
-                                label = "Выкл",
-                                selected = isOff,
-                                activeColor = Color(0xFF585666),
-                                enabled = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = { scope.launch { prefs.setEnabled(false) } },
-                            )
-                            ModeButton(
-                                label = "Авто",
-                                selected = isAuto,
-                                activeColor = Color(0xFFB58A3A),
-                                enabled = a11yConnected,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    scope.launch {
-                                        prefs.setAutoDetectDialogue(true)
-                                        prefs.setEnabled(true)
-                                    }
-                                },
-                            )
-                            ModeButton(
-                                label = "Вкл",
-                                selected = isManual,
-                                activeColor = Color(0xFF388E3C),
-                                enabled = a11yConnected,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    scope.launch {
-                                        prefs.setAutoDetectDialogue(false)
-                                        prefs.setEnabled(true)
-                                    }
-                                },
-                            )
-                        }
-
-                        Text(
-                            text = when {
-                                isOff -> "Сейчас выключено"
-                                engineState == EngineState.AUTO_CLICKING -> "Авто · активно"
-                                isAuto -> "Авто · само включается и останавливается"
-                                else -> "Включено · постоянные нажатия"
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (needA11ySetup || needAutoRefresh) {
+                        PermissionBanner(
+                            title = if (needA11ySetup) "Доступ к нажатиям" else "Обновите доступ для «Авто»",
+                            body = if (needA11ySetup) {
+                                "Включите «Luxin Tap» в разделе Спец. возможности, чтобы автонажатие заработало."
+                            } else {
+                                "Выключите и снова включите «Luxin Tap» в Спец. возможностях 1 раз."
                             },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            actionLabel = "Открыть настройки",
+                            onAction = onOpenA11ySettings,
                         )
                     }
-                }
 
-                // 2. Floating Button Card
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Плавающая кнопка", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Короткое нажатие — переключить режим, удержание — быстрые настройки прямо на экране.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    if (!overlayPermGranted) {
+                        PermissionBanner(
+                            title = "Поверх других приложений",
+                            body = "Разрешите отображение поверх окон, чтобы пользоваться плавающей кнопкой.",
+                            actionLabel = "Разрешить",
+                            onAction = onOpenOverlaySettings,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = onStartOverlay,
-                                enabled = overlayPermGranted,
-                                modifier = Modifier.weight(1f),
+                    }
+
+                    // 1. Mode Card: Выкл / Авто / Вкл
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Режим работы", style = MaterialTheme.typography.titleMedium)
+                            val isOff = !settings.enabled && engineState != EngineState.MACRO_RUNNING
+                            val isAuto = settings.enabled && settings.autoDetectDialogue
+                            val isManual = settings.enabled && !settings.autoDetectDialogue
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(if (overlayRunning) "Показать кнопку" else "Запустить кнопку")
+                                ModeButton(
+                                    label = "Выкл",
+                                    selected = isOff,
+                                    activeColor = Color(0xFF585666),
+                                    enabled = true,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        onStopPreset()
+                                        scope.launch { prefs.setEnabled(false) }
+                                    },
+                                )
+                                ModeButton(
+                                    label = "Авто",
+                                    selected = isAuto,
+                                    activeColor = Color(0xFFB58A3A),
+                                    enabled = a11yConnected,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        scope.launch {
+                                            prefs.setAutoDetectDialogue(true)
+                                            prefs.setEnabled(true)
+                                        }
+                                    },
+                                )
+                                ModeButton(
+                                    label = "Вкл",
+                                    selected = isManual,
+                                    activeColor = Color(0xFF388E3C),
+                                    enabled = a11yConnected,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        scope.launch {
+                                            prefs.setAutoDetectDialogue(false)
+                                            prefs.setEnabled(true)
+                                        }
+                                    },
+                                )
                             }
-                            if (overlayRunning) {
-                                OutlinedButton(onClick = onStopOverlay) {
-                                    Text("Убрать")
+
+                            Text(
+                                text = when {
+                                    engineState == EngineState.MACRO_RUNNING -> "Выполняется пресет (${macroProgress?.presetName ?: ""})"
+                                    isOff -> "Сейчас выключено"
+                                    engineState == EngineState.AUTO_CLICKING -> "Авто · активно"
+                                    isAuto -> "Авто · само включается и останавливается"
+                                    else -> "Включено · постоянные нажатия"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    // 2. Floating Button Card
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Плавающая кнопка", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Короткое нажатие — переключить режим, удержание — настройки и запуск пресетов поверх экрана.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onStartOverlay,
+                                    enabled = overlayPermGranted,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (overlayRunning) "Показать кнопку" else "Запустить кнопку")
+                                }
+                                if (overlayRunning) {
+                                    OutlinedButton(onClick = onStopOverlay) {
+                                        Text("Убрать")
+                                    }
+                                }
+                            }
+                            SwitchRow(
+                                title = "Запускать после перезагрузки",
+                                checked = settings.restoreOnBoot,
+                                onCheckedChange = { scope.launch { prefs.setRestoreOnBoot(it) } },
+                            )
+                        }
+                    }
+
+                    // 3. Delay Card
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Задержка нажатия: ${settings.clickDelayMs} мс",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(50, 100, 200, 400).forEach { ms ->
+                                    FilterChip(
+                                        selected = settings.clickDelayMs == ms,
+                                        onClick = { scope.launch { prefs.setClickDelayMs(ms) } },
+                                        label = { Text("$ms мс") },
+                                    )
+                                }
+                            }
+                            Slider(
+                                value = settings.clickDelayMs.coerceIn(50, 1000).toFloat(),
+                                onValueChange = {
+                                    val snapped = ((it / 10f).roundToInt() * 10).coerceIn(50, 1000)
+                                    scope.launch { prefs.setClickDelayMs(snapped) }
+                                },
+                                valueRange = 50f..1000f,
+                            )
+                        }
+                    }
+
+                    // 4. Tap Point Card
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Корректировка нажатия", style = MaterialTheme.typography.titleMedium)
+                            SwitchRow(
+                                title = "Автоподстройка точки",
+                                checked = settings.autoAdaptTapPoint,
+                                onCheckedChange = { scope.launch { prefs.setAutoAdaptTapPoint(it) } },
+                            )
+                            Text(
+                                "Горизонталь (X): ${(settings.coordXPercent * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Slider(
+                                value = settings.coordXPercent,
+                                onValueChange = { scope.launch { prefs.setCoordXPercent(it) } },
+                                valueRange = ModulePrefs.MIN_COORD_PERCENT..ModulePrefs.MAX_COORD_PERCENT,
+                            )
+                            Text(
+                                "Вертикаль (Y): ${(settings.coordYPercent * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Slider(
+                                value = settings.coordYPercent,
+                                onValueChange = { scope.launch { prefs.setCoordYPercent(it) } },
+                                valueRange = ModulePrefs.MIN_COORD_PERCENT..ModulePrefs.MAX_COORD_PERCENT,
+                            )
+                            SwitchRow(
+                                title = "Показывать метку точки",
+                                checked = settings.showTargetMarker,
+                                onCheckedChange = { scope.launch { prefs.setShowTargetMarker(it) } },
+                            )
+                            Text(
+                                "Позиция при выборе",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ChoiceChip("Нижняя", settings.choiceMode == ModulePrefs.ChoiceMode.PICK_LAST) {
+                                    scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.PICK_LAST) }
+                                }
+                                ChoiceChip("Верхняя", settings.choiceMode == ModulePrefs.ChoiceMode.PICK_FIRST) {
+                                    scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.PICK_FIRST) }
+                                }
+                                ChoiceChip("Пауза", settings.choiceMode == ModulePrefs.ChoiceMode.IGNORE) {
+                                    scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.IGNORE) }
                                 }
                             }
                         }
-                        SwitchRow(
-                            title = "Запускать после перезагрузки",
-                            checked = settings.restoreOnBoot,
-                            onCheckedChange = { scope.launch { prefs.setRestoreOnBoot(it) } },
-                        )
                     }
-                }
 
-                // 3. Delay Card
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "Задержка нажатия: ${settings.clickDelayMs} мс",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(50, 100, 200, 400).forEach { ms ->
-                                FilterChip(
-                                    selected = settings.clickDelayMs == ms,
-                                    onClick = { scope.launch { prefs.setClickDelayMs(ms) } },
-                                    label = { Text("$ms мс") },
-                                )
-                            }
+                    // Collapsible Support / Log Export
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        TextButton(onClick = { showSupport = !showSupport }) {
+                            Text(
+                                if (showSupport) "Скрыть экспорт логов" else "Экспорт логов",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        Slider(
-                            value = settings.clickDelayMs.coerceIn(50, 1000).toFloat(),
-                            onValueChange = {
-                                val snapped = ((it / 10f).roundToInt() * 10).coerceIn(50, 1000)
-                                scope.launch { prefs.setClickDelayMs(snapped) }
-                            },
-                            valueRange = 50f..1000f,
-                        )
-                    }
-                }
-
-                // 4. Tap Point Card
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Корректировка нажатия", style = MaterialTheme.typography.titleMedium)
-                        SwitchRow(
-                            title = "Автоподстройка точки",
-                            checked = settings.autoAdaptTapPoint,
-                            onCheckedChange = { scope.launch { prefs.setAutoAdaptTapPoint(it) } },
-                        )
-                        Text(
-                            "Горизонталь (X): ${(settings.coordXPercent * 100).roundToInt()}%",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Slider(
-                            value = settings.coordXPercent,
-                            onValueChange = { scope.launch { prefs.setCoordXPercent(it) } },
-                            valueRange = ModulePrefs.MIN_COORD_PERCENT..ModulePrefs.MAX_COORD_PERCENT,
-                        )
-                        Text(
-                            "Вертикаль (Y): ${(settings.coordYPercent * 100).roundToInt()}%",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Slider(
-                            value = settings.coordYPercent,
-                            onValueChange = { scope.launch { prefs.setCoordYPercent(it) } },
-                            valueRange = ModulePrefs.MIN_COORD_PERCENT..ModulePrefs.MAX_COORD_PERCENT,
-                        )
-                        SwitchRow(
-                            title = "Показывать метку точки",
-                            checked = settings.showTargetMarker,
-                            onCheckedChange = { scope.launch { prefs.setShowTargetMarker(it) } },
-                        )
-                        Text(
-                            "Позиция при выборе",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ChoiceChip("Нижняя", settings.choiceMode == ModulePrefs.ChoiceMode.PICK_LAST) {
-                                scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.PICK_LAST) }
-                            }
-                            ChoiceChip("Верхняя", settings.choiceMode == ModulePrefs.ChoiceMode.PICK_FIRST) {
-                                scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.PICK_FIRST) }
-                            }
-                            ChoiceChip("Пауза", settings.choiceMode == ModulePrefs.ChoiceMode.IGNORE) {
-                                scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.IGNORE) }
-                            }
-                        }
-                    }
-                }
-
-                // Collapsible Support / Log Export (hidden by default to keep UI super clean)
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    TextButton(onClick = { showSupport = !showSupport }) {
-                        Text(
-                            if (showSupport) "Скрыть экспорт логов" else "Экспорт логов",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    AnimatedVisibility(visible = showSupport) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = onExportLogs,
-                                modifier = Modifier.weight(1f),
+                        AnimatedVisibility(visible = showSupport) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Сохранить .txt")
-                            }
-                            OutlinedButton(onClick = onCopyLogs) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Копир.")
-                            }
-                            TextButton(onClick = onClearLogs) {
-                                Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                OutlinedButton(
+                                    onClick = onExportLogs,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Сохранить .txt")
+                                }
+                                OutlinedButton(onClick = onCopyLogs) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Копир.")
+                                }
+                                TextButton(onClick = onClearLogs) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
                     }
-                }
 
-                Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(16.dp))
+                }
             }
         }
     }

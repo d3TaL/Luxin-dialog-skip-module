@@ -15,6 +15,11 @@ import android.view.accessibility.AccessibilityNodeInfo
 import io.github.d3tal.luxin.dialogskip.MainActivity
 import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
+import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
+import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
+import io.github.d3tal.luxin.dialogskip.macro.MacroStep
+import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
@@ -54,6 +59,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         WATCHING,
         AUTO_CLICKING,
         MANUAL_CLICKING,
+        MACRO_RUNNING,
     }
 
     companion object {
@@ -92,6 +98,9 @@ class DialogSkipAccessibilityService : AccessibilityService() {
 
         private val _engineState = MutableStateFlow(EngineState.OFF)
         val engineState: StateFlow<EngineState> = _engineState.asStateFlow()
+
+        private val _macroProgress = MutableStateFlow<MacroProgress?>(null)
+        val macroProgress: StateFlow<MacroProgress?> = _macroProgress.asStateFlow()
 
         private val _pauseReason = MutableStateFlow<String?>(null)
         val pauseReason: StateFlow<String?> = _pauseReason.asStateFlow()
@@ -155,6 +164,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
 
     private var clickLoopJob: Job? = null
     private var watcherJob: Job? = null
+    private var macroJob: Job? = null
     private val pendingClick = AtomicBoolean(false)
     private var pendingSinceMs = 0L
     private var probeIndex = 0
@@ -168,6 +178,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         instance = this
         _connected.value = true
         prefs = ModulePrefs(applicationContext)
+        MacroStore.ensureLoaded(applicationContext)
 
         val caps = serviceInfo?.capabilities ?: 0
         val canGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
@@ -267,9 +278,18 @@ class DialogSkipAccessibilityService : AccessibilityService() {
 
     private fun reconcileEngineState(s: ModulePrefs.Settings) {
         if (!s.enabled) {
-            stopAllLoops("settings.enabled=false")
+            stopDialogueWatcher("settings.enabled=false")
+            stopClickLoop("settings.enabled=false")
+            _dialogueDetected.value = false
+            _matchSource.value = DialogueHudDetector.MatchSource.NONE
+            _autoTapTarget.value = null
+            if (macroJob?.isActive != true) {
+                _engineState.value = EngineState.OFF
+            }
             return
         }
+        // Enabling Auto or Manual mode stops any running preset
+        stopMacro("switched_to_autoclick")
         if (s.autoDetectDialogue) {
             startDialogueWatcherIfNeeded()
         } else {
@@ -283,12 +303,272 @@ class DialogSkipAccessibilityService : AccessibilityService() {
     }
 
     private fun stopAllLoops(reason: String) {
+        stopMacro(reason)
         stopDialogueWatcher(reason)
         stopClickLoop(reason)
         _dialogueDetected.value = false
         _matchSource.value = DialogueHudDetector.MatchSource.NONE
         _autoTapTarget.value = null
         _engineState.value = EngineState.OFF
+    }
+
+    // ------------------------------------------------------------------
+    // Preset / Macro sequence runner (TAP, HOLD, SWIPE, SWIPE+HOLD, WAIT)
+    // ------------------------------------------------------------------
+
+    fun startMacro(preset: MacroPreset) {
+        if (preset.steps.isEmpty()) {
+            DiagnosticLogStore.warn("MACRO", "Cannot start empty preset '${preset.name}'")
+            return
+        }
+        val caps = serviceInfo?.capabilities ?: 0
+        if ((caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) == 0) {
+            DiagnosticLogStore.error("MACRO", "Missing CAPABILITY_CAN_PERFORM_GESTURES for preset '${preset.name}'")
+            return
+        }
+
+        // Stop auto/manual modes cleanly before starting preset
+        stopMacro("restart")
+        stopDialogueWatcher("macro_started")
+        stopClickLoop("macro_started")
+        _dialogueDetected.value = false
+        _matchSource.value = DialogueHudDetector.MatchSource.NONE
+        _autoTapTarget.value = null
+        if (enabled.getAndSet(false)) {
+            scope.launch { prefs.setEnabled(false) }
+        }
+
+        _engineState.value = EngineState.MACRO_RUNNING
+        DiagnosticLogStore.log(
+            "MACRO",
+            "Start preset '${preset.name}' (${preset.steps.size} steps, runs=${if (preset.repeatRuns == 0) "inf" else preset.repeatRuns})",
+        )
+
+        macroJob = scope.launch {
+            try {
+                // Short grace pause so overlay dialog finishes closing before first tap
+                delay(280L)
+                var runIdx = 0
+                while (isActive && (preset.repeatRuns == 0 || runIdx < preset.repeatRuns)) {
+                    runIdx++
+                    for ((index, step) in preset.steps.withIndex()) {
+                        if (!isActive) break
+                        // Pause safely if user opens our settings UI mid-macro
+                        while (isActive && (OverlayService.isSettingsPanelOpen.get() || OverlayService.isTargetEditMode.get() || MainActivity.isForeground.get())) {
+                            delay(150L)
+                        }
+                        if (!isActive) break
+
+                        _macroProgress.value = MacroProgress(
+                            presetId = preset.id,
+                            presetName = preset.name,
+                            stepIndex = index + 1,
+                            totalSteps = preset.steps.size,
+                            stepLabel = step.label.ifBlank { step.type.name },
+                            runIndex = runIdx,
+                            totalRuns = preset.repeatRuns,
+                        )
+                        executeMacroStep(step, index + 1, preset.steps.size)
+                    }
+                }
+                DiagnosticLogStore.log("MACRO", "Preset '${preset.name}' completed cleanly")
+            } finally {
+                _macroProgress.value = null
+                if (_engineState.value == EngineState.MACRO_RUNNING) {
+                    _engineState.value = EngineState.OFF
+                }
+                DiagnosticLogStore.log("MACRO", "Preset '${preset.name}' stopped")
+            }
+        }
+    }
+
+    fun stopMacro(reason: String = "user_stop") {
+        val job = macroJob
+        macroJob = null
+        if (job != null) {
+            DiagnosticLogStore.log("MACRO", "Stopping preset: $reason")
+            job.cancel()
+        }
+        _macroProgress.value = null
+        if (_engineState.value == EngineState.MACRO_RUNNING) {
+            _engineState.value = EngineState.OFF
+        }
+    }
+
+    private suspend fun executeMacroStep(step: MacroStep, stepNumber: Int, totalSteps: Int) {
+        val repeats = step.repeatCount.coerceIn(1, 50)
+        for (rep in 1..repeats) {
+            val screen = ScreenMetricsHelper.getScreenMetrics(this)
+            when (step.type) {
+                StepType.WAIT -> {
+                    val ms = step.durationMs.coerceIn(50, 60_000).toLong()
+                    DiagnosticLogStore.log("MACRO", "Step $stepNumber/$totalSteps WAIT ${ms}ms (${step.label})")
+                    delay(ms)
+                }
+                StepType.TAP -> {
+                    val (x, y) = screen.toTapPoint(step.x1, step.y1)
+                    val dur = step.durationMs.coerceIn(15, 250).toLong()
+                    DiagnosticLogStore.log("MACRO", "Step $stepNumber/$totalSteps TAP (${x.toInt()},${y.toInt()}) ${dur}ms (${step.label})")
+                    dispatchPathGestureAwait(
+                        path = Path().apply { moveTo(x, y) },
+                        durationMs = dur,
+                    )
+                }
+                StepType.HOLD -> {
+                    val (x, y) = screen.toTapPoint(step.x1, step.y1)
+                    val dur = step.durationMs.coerceIn(50, 30_000).toLong()
+                    DiagnosticLogStore.log("MACRO", "Step $stepNumber/$totalSteps HOLD (${x.toInt()},${y.toInt()}) ${dur}ms (${step.label})")
+                    dispatchChunkedHold(x, y, dur)
+                }
+                StepType.SWIPE -> {
+                    val (x1, y1) = screen.toTapPoint(step.x1, step.y1)
+                    val (x2, y2) = screen.toTapPoint(step.x2, step.y2)
+                    val moveMs = step.durationMs.coerceIn(40, 10_000).toLong()
+                    val holdEndMs = step.holdEndMs.coerceIn(0, 30_000).toLong()
+                    DiagnosticLogStore.log(
+                        "MACRO",
+                        "Step $stepNumber/$totalSteps SWIPE (${x1.toInt()},${y1.toInt()})->(${x2.toInt()},${y2.toInt()}) " +
+                            "move=${moveMs}ms hold=${holdEndMs}ms (${step.label})",
+                    )
+                    if (holdEndMs > 0L) {
+                        dispatchSwipeAndHold(x1, y1, x2, y2, moveMs, holdEndMs)
+                    } else {
+                        val path = Path().apply {
+                            moveTo(x1, y1)
+                            lineTo(x2, y2)
+                        }
+                        dispatchPathGestureAwait(path = path, durationMs = moveMs)
+                    }
+                }
+            }
+            if (step.delayAfterMs > 0) {
+                delay(step.delayAfterMs.toLong())
+            }
+        }
+    }
+
+    private suspend fun dispatchPathGestureAwait(path: Path, durationMs: Long): Boolean {
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        return dispatchStrokeAwait(stroke, durationMs)
+    }
+
+    private suspend fun dispatchChunkedHold(x: Float, y: Float, totalHoldMs: Long) {
+        val chunkMs = 500L
+        var remaining = totalHoldMs
+        val firstChunk = remaining.coerceAtMost(chunkMs)
+        remaining -= firstChunk
+        var stroke = GestureDescription.StrokeDescription(
+            Path().apply { moveTo(x, y) },
+            0L,
+            firstChunk,
+            remaining > 0L,
+        )
+        var needRelease = remaining > 0L
+        try {
+            if (!dispatchStrokeAwait(stroke, firstChunk)) {
+                needRelease = false
+                return
+            }
+            while (remaining > 0L) {
+                val nextChunk = remaining.coerceAtMost(chunkMs)
+                remaining -= nextChunk
+                val willCont = remaining > 0L
+                stroke = stroke.continueStroke(Path().apply { moveTo(x, y) }, 0L, nextChunk, willCont)
+                needRelease = willCont
+                if (!dispatchStrokeAwait(stroke, nextChunk)) {
+                    needRelease = false
+                    return
+                }
+            }
+        } finally {
+            if (needRelease) {
+                runCatching {
+                    val release = stroke.continueStroke(Path().apply { moveTo(x, y) }, 0L, 15L, false)
+                    dispatchGesture(GestureDescription.Builder().addStroke(release).build(), null, null)
+                }
+            }
+        }
+    }
+
+    private suspend fun dispatchSwipeAndHold(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        moveMs: Long,
+        holdEndMs: Long,
+    ) {
+        val movePath = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        var stroke = GestureDescription.StrokeDescription(movePath, 0L, moveMs, true)
+        var needRelease = true
+        try {
+            if (!dispatchStrokeAwait(stroke, moveMs)) {
+                needRelease = false
+                return
+            }
+            val chunkMs = 500L
+            var remaining = holdEndMs
+            while (remaining > 0L) {
+                val nextChunk = remaining.coerceAtMost(chunkMs)
+                remaining -= nextChunk
+                val willCont = remaining > 0L
+                stroke = stroke.continueStroke(Path().apply { moveTo(x2, y2) }, 0L, nextChunk, willCont)
+                needRelease = willCont
+                if (!dispatchStrokeAwait(stroke, nextChunk)) {
+                    needRelease = false
+                    return
+                }
+            }
+        } finally {
+            if (needRelease) {
+                runCatching {
+                    val release = stroke.continueStroke(Path().apply { moveTo(x2, y2) }, 0L, 15L, false)
+                    dispatchGesture(GestureDescription.Builder().addStroke(release).build(), null, null)
+                }
+            }
+        }
+    }
+
+    private suspend fun dispatchStrokeAwait(
+        stroke: GestureDescription.StrokeDescription,
+        durationMs: Long,
+    ): Boolean {
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return withTimeoutOrNull(durationMs + 2000L) {
+            suspendCancellableCoroutine { cont ->
+                val accepted = try {
+                    dispatchGesture(
+                        gesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                lastClickAtMs.set(System.currentTimeMillis())
+                                DiagnosticLogStore.recordCompleted(0f, 0f, lastClickAtMs.get())
+                                if (cont.isActive) cont.resume(true)
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                DiagnosticLogStore.recordCancelled("macro_gesture_cancelled")
+                                DiagnosticLogStore.warn("MACRO", "Gesture cancelled (${durationMs}ms)")
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        },
+                        null,
+                    )
+                } catch (t: Throwable) {
+                    DiagnosticLogStore.error("MACRO", "dispatchGesture error: ${t.message}")
+                    false
+                }
+                if (accepted) {
+                    DiagnosticLogStore.recordDispatched()
+                } else {
+                    DiagnosticLogStore.recordFailed("macro_dispatch_false")
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+        } ?: false
     }
 
     // ------------------------------------------------------------------

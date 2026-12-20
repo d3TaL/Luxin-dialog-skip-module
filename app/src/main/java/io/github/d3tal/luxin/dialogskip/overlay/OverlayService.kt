@@ -44,6 +44,11 @@ import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.LogExporter
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetrics
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
+import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
+import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
+import io.github.d3tal.luxin.dialogskip.macro.MacroStep
+import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
@@ -59,16 +64,19 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Minimalist floating overlay for Luxin Tap:
- * - Single sleek floating dot (docked neatly in the top bar in landscape):
- *   • Short tap: cycles mode (Выкл → Авто → Вкл → Выкл)
- *   • Long press: opens floating settings (mode, delay, tap point adjustment)
+ * - Single sleek floating dot:
+ *   • Short tap: cycles mode (Выкл → Авто → Вкл → Выкл), or stops a running Preset immediately
+ *   • Long press: opens floating settings with two tabs (Автоклик | Пресеты)
  *   • Drag: moves freely anywhere on screen
- * - Tap target ring is hidden by default and only shown when enabled or while positioning ◎.
+ * - Visual on-screen Tap & Swipe step picker for building Preset sequences right on top of apps.
  */
 class OverlayService : Service() {
 
@@ -82,6 +90,9 @@ class OverlayService : Service() {
         const val ACTION_HIDE = "io.github.d3tal.luxin.dialogskip.HIDE_OVERLAY"
         const val ACTION_TOGGLE_VISIBILITY = "io.github.d3tal.luxin.dialogskip.TOGGLE_VISIBILITY"
         const val ACTION_TOGGLE_ENABLED = "io.github.d3tal.luxin.dialogskip.TOGGLE_ENABLED"
+        const val ACTION_OPEN_STEP_PICKER = "io.github.d3tal.luxin.dialogskip.OPEN_STEP_PICKER"
+        const val EXTRA_PICKER_PRESET_ID = "picker_preset_id"
+        const val EXTRA_PICKER_IS_SWIPE = "picker_is_swipe"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -104,16 +115,25 @@ class OverlayService : Service() {
             }
         }
 
+        fun startStepPicker(context: Context, presetId: String, isSwipe: Boolean) {
+            val i = Intent(context, OverlayService::class.java)
+                .setAction(ACTION_OPEN_STEP_PICKER)
+                .putExtra(EXTRA_PICKER_PRESET_ID, presetId)
+                .putExtra(EXTRA_PICKER_IS_SWIPE, isSwipe)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(i)
+            } else {
+                context.startService(i)
+            }
+        }
+
         fun stop(context: Context) {
             context.stopService(Intent(context, OverlayService::class.java))
         }
     }
 
-    private enum class UserMode {
-        OFF,
-        AUTO,
-        ON,
-    }
+    private enum class UserMode { OFF, AUTO, ON }
+    private enum class PanelTab { AUTOCLICK, PRESETS }
 
     // Luxin dark-gold palette
     private val colorBg = Color.parseColor("#ED18171E")
@@ -124,6 +144,8 @@ class OverlayService : Service() {
     private val colorAmber = Color.parseColor("#FFB58A3A")
     private val colorOnGold = Color.parseColor("#FF221C12")
     private val colorGreen = Color.parseColor("#FF388E3C")
+    private val colorPurple = Color.parseColor("#FF7E57C2")
+    private val colorPurpleBorder = Color.parseColor("#FFB39DDB")
     private val colorCyan = Color.parseColor("#FF0097A7")
     private val colorCyanBorder = Color.parseColor("#FF4DD0E1")
     private val colorYellowActive = Color.parseColor("#FF9E9D24")
@@ -144,17 +166,27 @@ class OverlayService : Service() {
     private var engineState: EngineState = EngineState.OFF
     private var matchSource: DialogueHudDetector.MatchSource = DialogueHudDetector.MatchSource.NONE
     private var liveAutoTarget: DialogueHudDetector.AutoTapTarget? = null
+    private var macroProgress: MacroProgress? = null
+    private var presets: List<MacroPreset> = emptyList()
+    private var selectedPresetId: String? = null
     private var userDraggedDot: Boolean = false
+    private var currentPanelTab: PanelTab = PanelTab.AUTOCLICK
 
-    // Floating mini-dot button
+    // Floating dot
     private var dotView: TextView? = null
     private var dotParams: WindowManager.LayoutParams? = null
 
-    // Target crosshair overlay (hidden by default)
+    // Target crosshair overlay (for autoclick tap point)
     private var targetView: CrosshairView? = null
     private var targetParams: WindowManager.LayoutParams? = null
 
-    // Clean in-overlay settings card (opened by long press on dot)
+    // On-screen visual step picker (for adding Tap or Swipe to a Preset)
+    private var stepPickerView: StepPickerOverlayView? = null
+    private var stepPickerBar: View? = null
+    private var stepPickerPresetId: String? = null
+    private var stepPickerIsSwipe: Boolean = false
+
+    // Settings panel
     private var panelView: View? = null
     private var panelParams: WindowManager.LayoutParams? = null
     private var panelControls: PanelControls? = null
@@ -174,6 +206,7 @@ class OverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = ModulePrefs(this)
+        MacroStore.ensureLoaded(this)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         displayManager = getSystemService(DisplayManager::class.java)
         displayManager?.registerDisplayListener(displayListener, mainHandler)
@@ -195,7 +228,6 @@ class OverlayService : Service() {
                 updateNotification()
             }
         }
-
         scope.launch {
             DialogSkipAccessibilityService.connected.collectLatest { isConn ->
                 a11yConnected = isConn
@@ -204,14 +236,12 @@ class OverlayService : Service() {
                 updateNotification()
             }
         }
-
         scope.launch {
             DialogSkipAccessibilityService.canTakeScreenshot.collectLatest { canShot ->
                 canTakeScreenshot = canShot
                 updatePanelUi()
             }
         }
-
         scope.launch {
             DialogSkipAccessibilityService.engineState.collectLatest { state ->
                 engineState = state
@@ -221,7 +251,6 @@ class OverlayService : Service() {
                 updateNotification()
             }
         }
-
         scope.launch {
             DialogSkipAccessibilityService.matchSource.collectLatest { src ->
                 matchSource = src
@@ -230,11 +259,32 @@ class OverlayService : Service() {
                 updateNotification()
             }
         }
-
         scope.launch {
             DialogSkipAccessibilityService.autoTapTarget.collectLatest { target ->
                 liveAutoTarget = target
                 syncTargetMarker()
+            }
+        }
+        scope.launch {
+            DialogSkipAccessibilityService.macroProgress.collectLatest { prog ->
+                macroProgress = prog
+                updateDotUi()
+                updatePanelUi()
+                updateNotification()
+            }
+        }
+        scope.launch {
+            MacroStore.presets.collectLatest { list ->
+                presets = list
+                rebuildPresetListInPanel()
+                updatePanelUi()
+            }
+        }
+        scope.launch {
+            MacroStore.selectedPresetId.collectLatest { id ->
+                selectedPresetId = id
+                rebuildPresetListInPanel()
+                updatePanelUi()
             }
         }
     }
@@ -248,14 +298,22 @@ class OverlayService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_VISIBILITY -> {
-                if (_isOverlayHidden.value) {
-                    showDotOverlay()
-                } else {
-                    hideOverlayCompletely()
-                }
+                if (_isOverlayHidden.value) showDotOverlay() else hideOverlayCompletely()
             }
             ACTION_TOGGLE_ENABLED -> {
-                cycleModeFromUser(showToast = false)
+                if (engineState == EngineState.MACRO_RUNNING) {
+                    DialogSkipAccessibilityService.instance?.stopMacro("notification_stop")
+                } else {
+                    cycleModeFromUser(showToast = false)
+                }
+            }
+            ACTION_OPEN_STEP_PICKER -> {
+                showDotOverlay()
+                val presetId = intent.getStringExtra(EXTRA_PICKER_PRESET_ID) ?: MacroStore.getSelectedPreset()?.id
+                val isSwipe = intent.getBooleanExtra(EXTRA_PICKER_IS_SWIPE, false)
+                if (presetId != null) {
+                    startVisualStepPicker(presetId, isSwipe)
+                }
             }
             ACTION_SHOW, null -> {
                 showDotOverlay()
@@ -283,7 +341,7 @@ class OverlayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // Mode cycling & visibility actions
+    // Mode & Preset actions
     // ------------------------------------------------------------------
 
     private fun currentUserMode(): UserMode = when {
@@ -304,18 +362,8 @@ class OverlayService : Service() {
     private fun applyUserMode(mode: UserMode, showToast: Boolean = false) {
         scope.launch {
             if (mode != UserMode.OFF && !DialogSkipAccessibilityService.isConnected()) {
-                DiagnosticLogStore.warn(
-                    TAG,
-                    "Mode $mode blocked: service disconnected (systemEnabled=${LogExporter.isAccessibilityEnabledInSystem(this@OverlayService)})",
-                )
-                Toast.makeText(
-                    this@OverlayService,
-                    "Включите «Luxin Tap» в Спец. возможностях",
-                    Toast.LENGTH_LONG,
-                ).show()
-                if (!_isOverlayHidden.value) {
-                    showSettingsPanel()
-                }
+                Toast.makeText(this@OverlayService, "Включите «Luxin Tap» в Спец. возможностях", Toast.LENGTH_LONG).show()
+                if (!_isOverlayHidden.value) showSettingsPanel()
                 return@launch
             }
             if (mode == UserMode.AUTO && !DialogSkipAccessibilityService.canTakeScreenshot.value) {
@@ -324,6 +372,9 @@ class OverlayService : Service() {
                     "Для режима «Авто» перевключите «Luxin Tap» в Спец. возможностях",
                     Toast.LENGTH_LONG,
                 ).show()
+            }
+            if (engineState == EngineState.MACRO_RUNNING) {
+                DialogSkipAccessibilityService.instance?.stopMacro("mode_change")
             }
             when (mode) {
                 UserMode.OFF -> {
@@ -349,21 +400,40 @@ class OverlayService : Service() {
                 }
                 Toast.makeText(this@OverlayService, label, Toast.LENGTH_SHORT).show()
             }
-            DiagnosticLogStore.log(TAG, "Overlay mode -> $mode")
         }
+    }
+
+    private fun startSelectedPresetFromOverlay() {
+        val svc = DialogSkipAccessibilityService.instance
+        if (svc == null) {
+            Toast.makeText(this, "Включите «Luxin Tap» в Спец. возможностях", Toast.LENGTH_LONG).show()
+            return
+        }
+        val preset = MacroStore.getSelectedPreset()
+        if (preset == null || preset.steps.isEmpty()) {
+            Toast.makeText(this, "Пресет пустой — добавьте шаги", Toast.LENGTH_SHORT).show()
+            return
+        }
+        hideSettingsPanel()
+        if (isTargetEditMode.get()) setTargetEditMode(false)
+        closeVisualStepPicker()
+        Toast.makeText(this, "Запуск: ${preset.name}", Toast.LENGTH_SHORT).show()
+        svc.startMacro(preset)
+    }
+
+    private fun stopRunningPresetFromOverlay() {
+        DialogSkipAccessibilityService.instance?.stopMacro("overlay_stop")
+        Toast.makeText(this, "Пресет остановлен", Toast.LENGTH_SHORT).show()
     }
 
     private fun hideOverlayCompletely() {
         hideSettingsPanel()
+        closeVisualStepPicker()
         if (isTargetEditMode.get()) setTargetEditMode(false)
         removeAllOverlayViews()
         _isOverlayHidden.value = true
         updateNotification()
-        Toast.makeText(
-            this,
-            "Кнопка скрыта. Вернуть можно из уведомления.",
-            Toast.LENGTH_SHORT,
-        ).show()
+        Toast.makeText(this, "Кнопка скрыта. Вернуть можно из уведомления.", Toast.LENGTH_SHORT).show()
     }
 
     private fun setTargetEditMode(edit: Boolean) {
@@ -382,16 +452,17 @@ class OverlayService : Service() {
         )
     }
 
-    private fun openMainApp() {
+    private fun openMainApp(openPresetsTab: Boolean = false) {
         if (isSettingsPanelOpen.get()) hideSettingsPanel()
         startActivity(
             Intent(this, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_OPEN_PRESETS_TAB, openPresetsTab)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
     }
 
     // ------------------------------------------------------------------
-    // 1. Sleek Floating Dot (tap = switch mode, hold = settings, drag = move)
+    // 1. Sleek Floating Dot (tap = switch mode / stop preset, hold = settings)
     // ------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
@@ -413,7 +484,7 @@ class OverlayService : Service() {
         val dot = TextView(this).apply {
             text = "○"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             alpha = 0.72f
@@ -434,12 +505,10 @@ class OverlayService : Service() {
 
         dotView = dot
         dotParams = lp
-
         safeAddView(dot, lp)
         updateDotUi()
         syncTargetMarker()
         updateNotification()
-        DiagnosticLogStore.log(TAG, "Overlay dot shown at (${lp.x},${lp.y}) screen=${screen.summary()}")
     }
 
     private fun updateDotUi() {
@@ -449,6 +518,11 @@ class OverlayService : Service() {
             !a11yConnected -> {
                 dot.text = "!"
                 dot.background = roundedRect(colorRed, radius, colorBorder, dp(1))
+            }
+            engineState == EngineState.MACRO_RUNNING -> {
+                val prog = macroProgress
+                dot.text = prog?.stepIndex?.toString() ?: "▶"
+                dot.background = roundedRect(colorPurple, radius, colorPurpleBorder, dp(2))
             }
             !currentSettings.enabled -> {
                 dot.text = "○"
@@ -497,11 +571,8 @@ class OverlayService : Service() {
                     longPressed = true
                     dot.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     if (isTargetEditMode.get()) setTargetEditMode(false)
-                    if (isSettingsPanelOpen.get()) {
-                        hideSettingsPanel()
-                    } else {
-                        showSettingsPanel()
-                    }
+                    closeVisualStepPicker()
+                    if (isSettingsPanelOpen.get()) hideSettingsPanel() else showSettingsPanel()
                 }
             }
 
@@ -541,11 +612,13 @@ class OverlayService : Service() {
                     MotionEvent.ACTION_UP -> {
                         mainHandler.removeCallbacks(longPressRunnable)
                         if (!dragged && !longPressed) {
-                            if (isSettingsPanelOpen.get()) {
-                                hideSettingsPanel()
-                            } else {
-                                if (isTargetEditMode.get()) setTargetEditMode(false)
-                                cycleModeFromUser(showToast = true)
+                            when {
+                                engineState == EngineState.MACRO_RUNNING -> stopRunningPresetFromOverlay()
+                                isSettingsPanelOpen.get() -> hideSettingsPanel()
+                                else -> {
+                                    if (isTargetEditMode.get()) setTargetEditMode(false)
+                                    cycleModeFromUser(showToast = true)
+                                }
                             }
                         }
                         return true
@@ -561,12 +634,144 @@ class OverlayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // 2. Target Crosshair Marker (hidden by default; draggable only in edit mode)
+    // 2. Visual On-Screen Tap / Swipe Step Picker (for Presets!)
+    // ------------------------------------------------------------------
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun startVisualStepPicker(presetId: String, isSwipe: Boolean) {
+        if (!Settings.canDrawOverlays(this)) return
+        hideSettingsPanel()
+        closeVisualStepPicker()
+        if (isTargetEditMode.get()) setTargetEditMode(false)
+
+        stepPickerPresetId = presetId
+        stepPickerIsSwipe = isSwipe
+        isTargetEditMode.set(true)
+
+        val screen = ScreenMetricsHelper.getScreenMetrics(this)
+        val picker = StepPickerOverlayView(this, isSwipe = isSwipe)
+        val pickerLp = createOverlayLayoutParams(
+            width = screen.width,
+            height = screen.height,
+            touchable = true,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+
+        // Compact floating action bar at top-center
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(colorBg, dp(14).toFloat(), colorBorder, dp(1))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        bar.addView(
+            makeActionButton("Отмена", colorNeutral, colorTextPrimary) {
+                closeVisualStepPicker()
+            },
+        )
+        if (isSwipe) {
+            bar.addView(
+                makeActionButton("Свайп", colorGold, colorOnGold) {
+                    savePickedStep(picker, holdEndMs = 0)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dp(6) }
+                },
+            )
+            bar.addView(
+                makeActionButton("Свайп + удерж. 2с", colorPurple, Color.WHITE) {
+                    savePickedStep(picker, holdEndMs = 2000)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dp(6) }
+                },
+            )
+        } else {
+            bar.addView(
+                makeActionButton("Сохранить тап", colorGold, colorOnGold) {
+                    savePickedStep(picker, holdEndMs = 0)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dp(6) }
+                },
+            )
+        }
+        val barLp = createOverlayLayoutParams(
+            width = WindowManager.LayoutParams.WRAP_CONTENT,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            touchable = true,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(12)
+        }
+
+        stepPickerView = picker
+        stepPickerBar = bar
+        safeAddView(picker, pickerLp)
+        safeAddView(bar, barLp)
+        Toast.makeText(
+            this,
+            if (isSwipe) "Перетащите точки A и B, затем нажмите «Свайп»" else "Перетащите точку и нажмите «Сохранить тап»",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun savePickedStep(picker: StepPickerOverlayView, holdEndMs: Int) {
+        val presetId = stepPickerPresetId ?: return
+        val preset = MacroStore.getPresetById(presetId) ?: return
+        val num = preset.steps.size + 1
+        val step = if (stepPickerIsSwipe) {
+            MacroStep(
+                label = if (holdEndMs > 0) "Движение #$num" else "Свайп #$num",
+                type = StepType.SWIPE,
+                x1 = picker.x1Pct,
+                y1 = picker.y1Pct,
+                x2 = picker.x2Pct,
+                y2 = picker.y2Pct,
+                durationMs = if (holdEndMs > 0) 120 else 280,
+                holdEndMs = holdEndMs,
+                delayAfterMs = 400,
+            )
+        } else {
+            MacroStep(
+                label = "Нажатие #$num",
+                type = StepType.TAP,
+                x1 = picker.x1Pct,
+                y1 = picker.y1Pct,
+                durationMs = 40,
+                delayAfterMs = 500,
+            )
+        }
+        MacroStore.appendStep(presetId, step)
+        Toast.makeText(this, "Шаг добавлен в «${preset.name}»", Toast.LENGTH_SHORT).show()
+        closeVisualStepPicker()
+    }
+
+    private fun closeVisualStepPicker() {
+        stepPickerBar?.let { safeRemoveView(it) }
+        stepPickerView?.let { safeRemoveView(it) }
+        stepPickerBar = null
+        stepPickerView = null
+        stepPickerPresetId = null
+        isTargetEditMode.set(false)
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Target Crosshair Marker (hidden by default; draggable only in edit mode)
     // ------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
     private fun syncTargetMarker() {
-        val editing = isTargetEditMode.get()
+        val editing = isTargetEditMode.get() && stepPickerView == null
         val overlayVisible = !_isOverlayHidden.value
         val shouldShow = Settings.canDrawOverlays(this) && (editing || (overlayVisible && currentSettings.showTargetMarker))
         if (!shouldShow) {
@@ -589,11 +794,7 @@ class OverlayService : Service() {
         if (existing == null || existingLp == null) {
             val marker = CrosshairView(this)
             marker.configure(editing = editing, active = activelyClicking && a11yConnected)
-            val lp = createOverlayLayoutParams(
-                width = sizePx,
-                height = sizePx,
-                touchable = editing,
-            ).apply {
+            val lp = createOverlayLayoutParams(width = sizePx, height = sizePx, touchable = editing).apply {
                 gravity = Gravity.TOP or Gravity.START
                 x = posX
                 y = posY
@@ -605,11 +806,7 @@ class OverlayService : Service() {
         } else {
             existing.configure(editing = editing, active = activelyClicking && a11yConnected)
             val touchableFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            existingLp.flags = if (editing) {
-                existingLp.flags and touchableFlag.inv()
-            } else {
-                existingLp.flags or touchableFlag
-            }
+            existingLp.flags = if (editing) existingLp.flags and touchableFlag.inv() else existingLp.flags or touchableFlag
             existingLp.x = posX
             existingLp.y = posY
             safeUpdateViewLayout(existing, existingLp)
@@ -629,7 +826,7 @@ class OverlayService : Service() {
             private var lastPctY = currentSettings.coordYPercent
 
             override fun onTouch(v: View, event: MotionEvent): Boolean {
-                if (!isTargetEditMode.get()) return false
+                if (!isTargetEditMode.get() || stepPickerView != null) return false
                 val lp = targetParams ?: return false
                 val sizePx = lp.width.coerceAtLeast(dp(52))
                 val screen = ScreenMetricsHelper.getScreenMetrics(this@OverlayService)
@@ -655,14 +852,8 @@ class OverlayService : Service() {
                         val cy = (startCenterY + dy).coerceIn(minY, maxY)
                         lp.x = (cx - sizePx / 2f).roundToInt()
                         lp.y = (cy - sizePx / 2f).roundToInt()
-                        lastPctX = (cx / screen.width.coerceAtLeast(1)).coerceIn(
-                            ModulePrefs.MIN_COORD_PERCENT,
-                            ModulePrefs.MAX_COORD_PERCENT,
-                        )
-                        lastPctY = (cy / screen.height.coerceAtLeast(1)).coerceIn(
-                            ModulePrefs.MIN_COORD_PERCENT,
-                            ModulePrefs.MAX_COORD_PERCENT,
-                        )
+                        lastPctX = (cx / screen.width.coerceAtLeast(1)).coerceIn(ModulePrefs.MIN_COORD_PERCENT, ModulePrefs.MAX_COORD_PERCENT)
+                        lastPctY = (cy / screen.height.coerceAtLeast(1)).coerceIn(ModulePrefs.MIN_COORD_PERCENT, ModulePrefs.MAX_COORD_PERCENT)
                         safeUpdateViewLayout(v, lp)
                         return true
                     }
@@ -692,13 +883,18 @@ class OverlayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // 3. Clean In-Overlay Settings Card (Mode, Delay, Tap Point)
+    // 4. Clean In-Overlay Settings Card (Tab 1: Автоклик | Tab 2: Пресеты)
     // ------------------------------------------------------------------
 
     private class PanelControls(
         val statusBadge: TextView,
         val permissionCard: View,
         val permissionText: TextView,
+        val tabAutoclickBtn: TextView,
+        val tabPresetsBtn: TextView,
+        val autoclickContainer: View,
+        val presetsContainer: View,
+        // Autoclick tab
         val modeChips: Map<UserMode, TextView>,
         val modeHint: TextView,
         val delayLabel: TextView,
@@ -710,6 +906,10 @@ class OverlayService : Service() {
         val switchAutoAdapt: Switch,
         val switchShowMarker: Switch,
         val choiceChips: Map<ModulePrefs.ChoiceMode, TextView>,
+        // Presets tab
+        val presetRunningLabel: TextView,
+        val presetStartStopBtn: TextView,
+        val presetListContainer: LinearLayout,
     )
 
     @SuppressLint("ClickableViewAccessibility")
@@ -718,7 +918,7 @@ class OverlayService : Service() {
         if (!Settings.canDrawOverlays(this)) return
 
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
-        val panelWidth = min(dp(305), (screen.width * 0.90f).toInt())
+        val panelWidth = min(dp(312), (screen.width * 0.90f).toInt())
         val maxScrollHeight = (screen.height * 0.72f).toInt().coerceAtLeast(dp(180))
 
         val root = LinearLayout(this).apply {
@@ -756,6 +956,32 @@ class OverlayService : Service() {
         header.addView(closeBtn)
         root.addView(header)
 
+        // Two-tab switcher: Автоклик | Пресеты
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        }
+        val tabAutoclickBtn = makeActionButton("Автоклик", colorGold, colorOnGold) {
+            currentPanelTab = PanelTab.AUTOCLICK
+            updatePanelUi()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tabPresetsBtn = makeActionButton("Пресеты", colorNeutral, colorTextPrimary) {
+            currentPanelTab = PanelTab.PRESETS
+            updatePanelUi()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+            }
+        }
+        tabRow.addView(tabAutoclickBtn)
+        tabRow.addView(tabPresetsBtn)
+        root.addView(tabRow)
+
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -765,7 +991,7 @@ class OverlayService : Service() {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(content)
 
-        // Friendly permission banner (hidden once ready)
+        // Permission banner (hidden once ready)
         val permissionCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedRect(Color.parseColor("#FF3B1F22"), dp(10).toFloat(), colorRed, dp(1))
@@ -778,9 +1004,7 @@ class OverlayService : Service() {
         }
         permissionCard.addView(permissionText)
         permissionCard.addView(
-            makeActionButton("Открыть настройки", colorGold, colorOnGold) {
-                openAccessibilitySettings()
-            }.apply {
+            makeActionButton("Открыть настройки", colorGold, colorOnGold) { openAccessibilitySettings() }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -789,7 +1013,9 @@ class OverlayService : Service() {
         )
         content.addView(permissionCard)
 
-        // 1. Mode selector: Выкл / Авто / Вкл
+        // ---------- TAB 1: AUTOCLICK ----------
+        val autoclickContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
         val modeCard = makeSectionCard()
         modeCard.addView(makeSectionTitle("Режим"))
         val modeRow = LinearLayout(this).apply {
@@ -800,11 +1026,7 @@ class OverlayService : Service() {
             ).apply { topMargin = dp(6) }
         }
         val modeChips = LinkedHashMap<UserMode, TextView>()
-        listOf(
-            UserMode.OFF to "Выкл",
-            UserMode.AUTO to "Авто",
-            UserMode.ON to "Вкл",
-        ).forEachIndexed { idx, (mode, label) ->
+        listOf(UserMode.OFF to "Выкл", UserMode.AUTO to "Авто", UserMode.ON to "Вкл").forEachIndexed { idx, (mode, label) ->
             val chip = TextView(this).apply {
                 text = label
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -822,9 +1044,8 @@ class OverlayService : Service() {
         modeCard.addView(modeRow)
         val modeHint = makeSmallHint("")
         modeCard.addView(modeHint)
-        content.addView(modeCard)
+        autoclickContainer.addView(modeCard)
 
-        // 2. Delay (50..1000 ms)
         val delayCard = makeSectionCard()
         val delayLabel = makeSectionTitle("Задержка: 100 мс")
         delayCard.addView(delayLabel)
@@ -852,7 +1073,6 @@ class OverlayService : Service() {
             delayRow.addView(chip)
         }
         delayCard.addView(delayRow)
-
         val delaySeek = makeSeekBar(
             max = 95,
             onProgress = { p, fromUser ->
@@ -862,17 +1082,14 @@ class OverlayService : Service() {
             onStop = { p -> scope.launch { prefs.setClickDelayMs(50 + p * 10) } },
         )
         delayCard.addView(delaySeek)
-        content.addView(delayCard)
+        autoclickContainer.addView(delayCard)
 
-        // 3. Tap Point Adjustment
         val pointCard = makeSectionCard()
         val pointLabel = makeSectionTitle("Точка нажатия")
         pointCard.addView(pointLabel)
-
         val switchAutoAdapt = addSwitchRow(pointCard, "Автоподстройка точки") { checked ->
             scope.launch { prefs.setAutoAdaptTapPoint(checked) }
         }
-
         pointCard.addView(
             makeActionButton("◎ Выбрать на экране", colorNeutral, colorGold) {
                 hideSettingsPanel()
@@ -884,7 +1101,6 @@ class OverlayService : Service() {
                 ).apply { topMargin = dp(4) }
             },
         )
-
         val xSeek = makeSeekBar(
             max = 96,
             onProgress = { p, fromUser ->
@@ -905,11 +1121,9 @@ class OverlayService : Service() {
         pointCard.addView(xSeek)
         pointCard.addView(makeSmallHint("Вертикаль (Y)"))
         pointCard.addView(ySeek)
-
         val switchShowMarker = addSwitchRow(pointCard, "Показывать метку") { checked ->
             scope.launch { prefs.setShowTargetMarker(checked) }
         }
-
         pointCard.addView(makeSmallHint("Позиция при выборе"))
         val choiceRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -939,9 +1153,83 @@ class OverlayService : Service() {
             choiceRow.addView(chip)
         }
         pointCard.addView(choiceRow)
-        content.addView(pointCard)
+        autoclickContainer.addView(pointCard)
+        content.addView(autoclickContainer)
 
-        // 4. Clean footer actions
+        // ---------- TAB 2: PRESETS ----------
+        val presetsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val runCard = makeSectionCard()
+        val presetRunningLabel = TextView(this).apply {
+            setTextColor(colorTextSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, 0, 0, dp(6))
+        }
+        val presetStartStopBtn = makeActionButton("▶ Запустить пресет", colorPurple, Color.WHITE) {
+            if (engineState == EngineState.MACRO_RUNNING) {
+                stopRunningPresetFromOverlay()
+            } else {
+                startSelectedPresetFromOverlay()
+            }
+        }
+        runCard.addView(presetRunningLabel)
+        runCard.addView(presetStartStopBtn)
+        presetsContainer.addView(runCard)
+
+        val listCard = makeSectionCard()
+        listCard.addView(makeSectionTitle("Сохранённые пресеты"))
+        val presetListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+        listCard.addView(presetListContainer)
+        presetsContainer.addView(listCard)
+
+        val quickAddCard = makeSectionCard()
+        quickAddCard.addView(makeSectionTitle("Добавить шаг на экране"))
+        val addRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+        addRow.addView(
+            makeActionButton("+ Тап", colorNeutral, colorGold) {
+                val id = MacroStore.getSelectedPreset()?.id
+                if (id != null) startVisualStepPicker(id, isSwipe = false)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        addRow.addView(
+            makeActionButton("+ Свайп", colorNeutral, colorGold) {
+                val id = MacroStore.getSelectedPreset()?.id
+                if (id != null) startVisualStepPicker(id, isSwipe = true)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(6)
+                }
+            },
+        )
+        quickAddCard.addView(addRow)
+        quickAddCard.addView(
+            makeActionButton("Редактор пресетов", colorCard, colorTextPrimary) {
+                openMainApp(openPresetsTab = true)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            },
+        )
+        presetsContainer.addView(quickAddCard)
+        content.addView(presetsContainer)
+
+        // Footer actions
         val footerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         footerRow.addView(
             makeActionButton("Скрыть", colorNeutral, colorGold) { hideOverlayCompletely() }.apply {
@@ -949,7 +1237,9 @@ class OverlayService : Service() {
             },
         )
         footerRow.addView(
-            makeActionButton("Приложение", colorCard, colorTextPrimary) { openMainApp() }.apply {
+            makeActionButton("Приложение", colorCard, colorTextPrimary) {
+                openMainApp(openPresetsTab = currentPanelTab == PanelTab.PRESETS)
+            }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = dp(6)
                 }
@@ -986,6 +1276,10 @@ class OverlayService : Service() {
             statusBadge = statusBadge,
             permissionCard = permissionCard,
             permissionText = permissionText,
+            tabAutoclickBtn = tabAutoclickBtn,
+            tabPresetsBtn = tabPresetsBtn,
+            autoclickContainer = autoclickContainer,
+            presetsContainer = presetsContainer,
             modeChips = modeChips,
             modeHint = modeHint,
             delayLabel = delayLabel,
@@ -997,13 +1291,47 @@ class OverlayService : Service() {
             switchAutoAdapt = switchAutoAdapt,
             switchShowMarker = switchShowMarker,
             choiceChips = choiceChips,
+            presetRunningLabel = presetRunningLabel,
+            presetStartStopBtn = presetStartStopBtn,
+            presetListContainer = presetListContainer,
         )
         panelView = root
         panelParams = lp
         isSettingsPanelOpen.set(true)
 
         safeAddView(root, lp)
+        rebuildPresetListInPanel()
         updatePanelUi()
+    }
+
+    private fun rebuildPresetListInPanel() {
+        val c = panelControls ?: return
+        c.presetListContainer.removeAllViews()
+        if (presets.isEmpty()) {
+            c.presetListContainer.addView(makeSmallHint("Нет пресетов. Создайте в приложении."))
+            return
+        }
+        val activeId = selectedPresetId ?: presets.first().id
+        presets.forEachIndexed { idx, preset ->
+            val selected = preset.id == activeId
+            val item = TextView(this).apply {
+                text = "${preset.name}  ·  ${preset.steps.size} шаг."
+                setTextColor(if (selected) colorOnGold else colorTextPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundedRect(
+                    if (selected) colorGold else colorNeutral,
+                    dp(8).toFloat(),
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { if (idx > 0) topMargin = dp(5) }
+                setOnClickListener { MacroStore.selectPreset(preset.id) }
+            }
+            c.presetListContainer.addView(item)
+        }
     }
 
     private fun hideSettingsPanel() {
@@ -1021,6 +1349,7 @@ class OverlayService : Service() {
         try {
             c.statusBadge.text = when {
                 !a11yConnected -> "Нет доступа"
+                engineState == EngineState.MACRO_RUNNING -> "Пресет"
                 engineState == EngineState.AUTO_CLICKING || engineState == EngineState.MANUAL_CLICKING -> "Активно"
                 engineState == EngineState.WATCHING -> "Ожидание"
                 else -> "Пауза"
@@ -1028,6 +1357,7 @@ class OverlayService : Service() {
             c.statusBadge.background = roundedRect(
                 when {
                     !a11yConnected -> colorRed
+                    engineState == EngineState.MACRO_RUNNING -> colorPurple
                     engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_CYAN -> colorCyan
                     engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_YELLOW -> colorYellowActive
                     engineState == EngineState.AUTO_CLICKING || engineState == EngineState.MANUAL_CLICKING -> colorGreen
@@ -1038,8 +1368,17 @@ class OverlayService : Service() {
             )
             c.statusBadge.setTextColor(Color.WHITE)
 
+            // Tab styling
+            val isAutoTab = currentPanelTab == PanelTab.AUTOCLICK
+            c.tabAutoclickBtn.background = roundedRect(if (isAutoTab) colorGold else colorNeutral, dp(8).toFloat())
+            c.tabAutoclickBtn.setTextColor(if (isAutoTab) colorOnGold else colorTextPrimary)
+            c.tabPresetsBtn.background = roundedRect(if (!isAutoTab) colorPurple else colorNeutral, dp(8).toFloat())
+            c.tabPresetsBtn.setTextColor(if (!isAutoTab) Color.WHITE else colorTextPrimary)
+            c.autoclickContainer.visibility = if (isAutoTab) View.VISIBLE else View.GONE
+            c.presetsContainer.visibility = if (!isAutoTab) View.VISIBLE else View.GONE
+
             val needA11y = !a11yConnected
-            val needRefresh = a11yConnected && currentSettings.autoDetectDialogue && !canTakeScreenshot
+            val needRefresh = a11yConnected && isAutoTab && currentSettings.autoDetectDialogue && !canTakeScreenshot
             c.permissionCard.visibility = if (needA11y || needRefresh) View.VISIBLE else View.GONE
             if (needA11y) {
                 c.permissionText.text = "Включите «Luxin Tap» в разделе Спец. возможности."
@@ -1047,9 +1386,10 @@ class OverlayService : Service() {
                 c.permissionText.text = "Для режима «Авто» выключите и снова включите «Luxin Tap» в Спец. возможностях."
             }
 
+            // Autoclick controls
             val activeMode = currentUserMode()
             c.modeChips.forEach { (mode, chip) ->
-                val selected = mode == activeMode
+                val selected = mode == activeMode && engineState != EngineState.MACRO_RUNNING
                 val bg = when {
                     !selected -> colorNeutral
                     mode == UserMode.OFF -> Color.parseColor("#FF585666")
@@ -1060,7 +1400,7 @@ class OverlayService : Service() {
                 chip.setTextColor(if (selected) Color.WHITE else colorTextSecondary)
             }
             c.modeHint.text = when (activeMode) {
-                UserMode.OFF -> "Короткий тап по кнопке меняет режим, удержание — настройки"
+                UserMode.OFF -> "Короткий тап по точке меняет режим, удержание — настройки"
                 UserMode.AUTO -> "Автоматически запускается и останавливается сам"
                 UserMode.ON -> "Постоянные нажатия в выбранную точку"
             }
@@ -1089,6 +1429,24 @@ class OverlayService : Service() {
                 val selected = s.choiceMode == mode
                 chip.background = roundedRect(if (selected) colorGold else colorNeutral, dp(8).toFloat())
                 chip.setTextColor(if (selected) colorOnGold else colorTextPrimary)
+            }
+
+            // Presets controls
+            val prog = macroProgress
+            val isMacro = engineState == EngineState.MACRO_RUNNING
+            if (isMacro && prog != null) {
+                c.presetRunningLabel.text = "Выполняется: ${prog.presetName} · шаг ${prog.stepIndex}/${prog.totalSteps}"
+                c.presetStartStopBtn.text = "■ Остановить"
+                c.presetStartStopBtn.background = roundedRect(colorRed, dp(8).toFloat())
+            } else {
+                val sel = MacroStore.getSelectedPreset()
+                c.presetRunningLabel.text = if (sel != null) {
+                    "Выбран: ${sel.name} (${sel.steps.size} шаг.) · тап по точке остановит выполнение"
+                } else {
+                    "Выберите или создайте пресет"
+                }
+                c.presetStartStopBtn.text = "▶ Запустить пресет"
+                c.presetStartStopBtn.background = roundedRect(colorPurple, dp(8).toFloat())
             }
         } finally {
             updatingPanelUi = false
@@ -1141,6 +1499,7 @@ class OverlayService : Service() {
 
     private fun removeAllOverlayViews() {
         hideSettingsPanel()
+        closeVisualStepPicker()
         removeTargetMarker()
         dotView?.let { safeRemoveView(it) }
         dotView = null
@@ -1151,11 +1510,7 @@ class OverlayService : Service() {
     // WindowManager & UI builder helpers
     // ------------------------------------------------------------------
 
-    private fun createOverlayLayoutParams(
-        width: Int,
-        height: Int,
-        touchable: Boolean,
-    ): WindowManager.LayoutParams {
+    private fun createOverlayLayoutParams(width: Int, height: Int, touchable: Boolean): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -1319,18 +1674,14 @@ class OverlayService : Service() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     // ------------------------------------------------------------------
-    // Target Crosshair View
+    // Custom Views: Crosshair & Full-screen Tap/Swipe Step Picker
     // ------------------------------------------------------------------
 
     private inner class CrosshairView(context: Context) : View(context) {
         private var editing = false
         private var active = false
-
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(2).toFloat()
-        }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
         fun configure(editing: Boolean, active: Boolean) {
@@ -1344,13 +1695,11 @@ class OverlayService : Service() {
             val cx = width / 2f
             val cy = height / 2f
             val radius = (min(width, height) / 2f) - dp(4)
-
             val mainColor = when {
                 editing -> colorGold
                 active -> Color.parseColor("#FF66BB6A")
                 else -> Color.parseColor("#FFD3BC8E")
             }
-
             fillPaint.color = mainColor
             fillPaint.alpha = if (editing) 70 else 28
             canvas.drawCircle(cx, cy, radius, fillPaint)
@@ -1369,6 +1718,137 @@ class OverlayService : Service() {
             dotPaint.color = if (editing) Color.WHITE else mainColor
             dotPaint.alpha = if (editing) 255 else 210
             canvas.drawCircle(cx, cy, dp(3).toFloat(), dotPaint)
+        }
+    }
+
+    /**
+     * Full-screen translucent canvas allowing the user to visually place a Tap point (A)
+     * or a Swipe arrow (A -> B) directly over any game screen.
+     */
+    private inner class StepPickerOverlayView(
+        context: Context,
+        private val isSwipe: Boolean,
+    ) : View(context) {
+        var x1Pct: Float = if (isSwipe) 0.35f else 0.50f
+        var y1Pct: Float = if (isSwipe) 0.65f else 0.50f
+        var x2Pct: Float = 0.65f
+        var y2Pct: Float = 0.45f
+
+        private var activeHandle = 0 // 1 = A, 2 = B
+        private val handleRadius = dp(24).toFloat()
+
+        private val scrimPaint = Paint().apply { color = Color.parseColor("#33000000") }
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = colorGold
+            strokeWidth = dp(3).toFloat()
+            style = Paint.Style.STROKE
+        }
+        private val fillA = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colorGold }
+        private val fillB = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colorPurple }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = colorOnGold
+            textSize = dp(14).toFloat()
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dp(11).toFloat()
+            textAlign = Paint.Align.CENTER
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
+
+            val ax = x1Pct * width
+            val ay = y1Pct * height
+
+            if (isSwipe) {
+                val bx = x2Pct * width
+                val by = y2Pct * height
+                canvas.drawLine(ax, ay, bx, by, linePaint)
+                // Arrowhead near B
+                val angle = atan2((by - ay).toDouble(), (bx - ax).toDouble())
+                val tipX = bx - cos(angle).toFloat() * handleRadius
+                val tipY = by - sin(angle).toFloat() * handleRadius
+                val arrowLen = dp(12).toFloat()
+                canvas.drawLine(
+                    tipX,
+                    tipY,
+                    tipX - cos(angle - 0.5).toFloat() * arrowLen,
+                    tipY - sin(angle - 0.5).toFloat() * arrowLen,
+                    linePaint,
+                )
+                canvas.drawLine(
+                    tipX,
+                    tipY,
+                    tipX - cos(angle + 0.5).toFloat() * arrowLen,
+                    tipY - sin(angle + 0.5).toFloat() * arrowLen,
+                    linePaint,
+                )
+
+                // Draw handle B
+                canvas.drawCircle(bx, by, handleRadius, fillB)
+                canvas.drawCircle(bx, by, handleRadius, ringPaint)
+                textPaint.color = Color.WHITE
+                canvas.drawText("B", bx, by + dp(5), textPaint)
+                canvas.drawText("${(x2Pct * 100).roundToInt()}%, ${(y2Pct * 100).roundToInt()}%", bx, by + handleRadius + dp(14), labelPaint)
+            }
+
+            // Draw handle A
+            canvas.drawCircle(ax, ay, handleRadius, fillA)
+            canvas.drawCircle(ax, ay, handleRadius, ringPaint)
+            textPaint.color = colorOnGold
+            canvas.drawText(if (isSwipe) "A" else "◎", ax, ay + dp(5), textPaint)
+            canvas.drawText("${(x1Pct * 100).roundToInt()}%, ${(y1Pct * 100).roundToInt()}%", ax, ay + handleRadius + dp(14), labelPaint)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (width <= 0 || height <= 0) return false
+            val tx = event.x
+            val ty = event.y
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val distA = kotlin.math.hypot((tx - x1Pct * width).toDouble(), (ty - y1Pct * height).toDouble())
+                    if (isSwipe) {
+                        val distB = kotlin.math.hypot((tx - x2Pct * width).toDouble(), (ty - y2Pct * height).toDouble())
+                        activeHandle = if (distB < distA) 2 else 1
+                    } else {
+                        activeHandle = 1
+                    }
+                    updateHandle(tx, ty)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    updateHandle(tx, ty)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    activeHandle = 0
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+
+        private fun updateHandle(px: Float, py: Float) {
+            val pctX = (px / width).coerceIn(0.02f, 0.98f)
+            val pctY = (py / height).coerceIn(0.02f, 0.98f)
+            if (activeHandle == 2) {
+                x2Pct = pctX
+                y2Pct = pctY
+            } else {
+                x1Pct = pctX
+                y1Pct = pctY
+            }
+            invalidate()
         }
     }
 
@@ -1428,16 +1908,20 @@ class OverlayService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val prog = macroProgress
         val statusText = when {
+            engineState == EngineState.MACRO_RUNNING && prog != null ->
+                "Пресет «${prog.presetName}» · шаг ${prog.stepIndex}/${prog.totalSteps}"
             !currentSettings.enabled -> "Выключено"
             engineState == EngineState.AUTO_CLICKING -> "Авто · активно (${currentSettings.clickDelayMs} мс)"
             engineState == EngineState.WATCHING -> "Авто · ожидание"
             else -> "Включено (${currentSettings.clickDelayMs} мс)"
         }
-        val modeBtn = when (currentUserMode()) {
-            UserMode.OFF -> "Авто"
-            UserMode.AUTO -> "Вкл"
-            UserMode.ON -> "Выкл"
+        val modeBtn = when {
+            engineState == EngineState.MACRO_RUNNING -> "Стоп"
+            currentUserMode() == UserMode.OFF -> "Авто"
+            currentUserMode() == UserMode.AUTO -> "Вкл"
+            else -> "Выкл"
         }
         val visLabel = if (_isOverlayHidden.value) "Показать" else "Скрыть"
 
