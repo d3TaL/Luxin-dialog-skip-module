@@ -57,7 +57,7 @@ object LogExporter {
         val (tapX, tapY) = screen.toTapPoint(settings.coordXPercent, settings.coordYPercent)
 
         return buildString {
-            appendLine("=== Luxin Dialog Skip Diagnostic Log ===")
+            appendLine("=== Luxin Tap Diagnostic Log ===")
             appendLine("Generated: $now")
             appendLine("App: ${context.packageName} ${pkgInfo?.versionName ?: "?"} ($versionCode)")
             appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
@@ -130,7 +130,7 @@ object LogExporter {
     fun copyReportToClipboard(context: Context, settings: ModulePrefs.Settings) {
         val report = buildReport(context, settings)
         val cm = context.getSystemService(ClipboardManager::class.java)
-        cm?.setPrimaryClip(ClipData.newPlainText("Luxin Dialog Skip Log", report))
+        cm?.setPrimaryClip(ClipData.newPlainText("Luxin Tap Log", report))
         DiagnosticLogStore.log("EXPORT", "Copied diagnostic log to clipboard (${report.length} chars)")
     }
 
@@ -138,7 +138,7 @@ object LogExporter {
         val report = buildReport(context, settings)
         val dir = File(context.filesDir, "logs").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "dialog_skip_log_$stamp.txt"
+        val fileName = "luxin_tap_log_$stamp.txt"
         val file = File(dir, fileName)
         file.writeText(report, StandardCharsets.UTF_8)
         File(dir, "latest.log").writeText(report, StandardCharsets.UTF_8)
@@ -158,7 +158,7 @@ object LogExporter {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_STREAM, uri)
                     putExtra(Intent.EXTRA_SUBJECT, fileName)
-                    putExtra(Intent.EXTRA_TEXT, "Luxin Dialog Skip diagnostic log ($fileName)")
+                    putExtra(Intent.EXTRA_TEXT, "Luxin Tap log ($fileName)")
                     clipData = ClipData.newRawUri(fileName, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
@@ -178,7 +178,7 @@ object LogExporter {
 
     private fun saveCopyToDownloads(context: Context, fileName: String, content: String): String? {
         return runCatching {
-            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/LuxinDialogSkip"
+            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/LuxinTap"
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, "text/plain")
@@ -195,7 +195,7 @@ object LogExporter {
                 put(MediaStore.Downloads.IS_PENDING, 0)
             }
             resolver.update(uri, done, null, null)
-            "LuxinDialogSkip/$fileName"
+            "LuxinTap/$fileName"
         }.onFailure { err ->
             DiagnosticLogStore.warn("EXPORT", "MediaStore Downloads copy skipped: ${err.message}")
         }.getOrNull()

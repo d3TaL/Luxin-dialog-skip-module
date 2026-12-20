@@ -16,7 +16,6 @@ import androidx.lifecycle.lifecycleScope
 import io.github.d3tal.luxin.dialogskip.contract.LuxinModuleContract
 import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.LogExporter
-import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
 import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
@@ -33,19 +32,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var prefs: ModulePrefs
     private var a11yEnabledInSystem by mutableStateOf(false)
     private var overlayPerm by mutableStateOf(false)
-    private var lastTestResult by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         prefs = ModulePrefs(this)
 
-        DiagnosticLogStore.log(
-            "UI",
-            "MainActivity onCreate action=${intent?.action ?: "null"} screen=${ScreenMetricsHelper.getScreenMetrics(this).summary()}",
-        )
-
-        // Handle Luxin intents
         when (intent?.action) {
             LuxinModuleContract.ACTION_TOGGLE -> {
                 handleToggle(intent)
@@ -70,8 +62,6 @@ class MainActivity : ComponentActivity() {
             val canTakeScreenshot by DialogSkipAccessibilityService.canTakeScreenshot.collectAsState()
             val engineState by DialogSkipAccessibilityService.engineState.collectAsState()
             val overlayRunning by OverlayService.isRunning.collectAsState()
-            val stats by DiagnosticLogStore.stats.collectAsState()
-            val logLines by DiagnosticLogStore.lines.collectAsState()
 
             SettingsScreen(
                 prefs = prefs,
@@ -81,9 +71,6 @@ class MainActivity : ComponentActivity() {
                 engineState = engineState,
                 overlayPermGranted = overlayPerm,
                 overlayRunning = overlayRunning,
-                stats = stats,
-                logLines = logLines,
-                lastTestResult = lastTestResult,
                 onOpenA11ySettings = { openAccessibilitySettings() },
                 onOpenOverlaySettings = { openOverlaySettings() },
                 onStartOverlay = {
@@ -94,12 +81,11 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onStopOverlay = { OverlayService.stop(this) },
-                onTestTapAt = { x, y -> runTestTap(x, y) },
                 onExportLogs = { exportLogs() },
                 onCopyLogs = { copyLogs() },
                 onClearLogs = {
                     DiagnosticLogStore.clear()
-                    lastTestResult = null
+                    Toast.makeText(this, "Логи очищены", Toast.LENGTH_SHORT).show()
                 },
             )
         }
@@ -110,11 +96,6 @@ class MainActivity : ComponentActivity() {
         isForeground.set(true)
         a11yEnabledInSystem = LogExporter.isAccessibilityEnabledInSystem(this)
         overlayPerm = Settings.canDrawOverlays(this)
-        DiagnosticLogStore.log(
-            "UI",
-            "onResume a11ySystem=$a11yEnabledInSystem a11yConnected=${DialogSkipAccessibilityService.isConnected()} " +
-                "overlayPerm=$overlayPerm overlayRunning=${OverlayService.isRunning.value}",
-        )
     }
 
     override fun onPause() {
@@ -152,7 +133,6 @@ class MainActivity : ComponentActivity() {
             val next = force ?: !prefs.get().enabled
             prefs.setEnabled(next)
             DialogSkipAccessibilityService.enabled.set(next)
-            DiagnosticLogStore.log("CONTRACT", "ACTION_TOGGLE -> enabled=$next")
             setResult(RESULT_OK, buildStatusIntent())
         }
     }
@@ -180,32 +160,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runTestTap(x: Float?, y: Float?) {
-        val svc = DialogSkipAccessibilityService.instance
-        if (svc == null) {
-            val msg = "Служба спец. возможностей не подключена"
-            lastTestResult = "✗ $msg"
-            DiagnosticLogStore.warn("TEST", msg)
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-            return
-        }
-        svc.forceTestClick(explicitX = x, explicitY = y) { ok, message ->
-            lastTestResult = if (ok) "✓ $message" else "✗ $message"
-            Toast.makeText(this, lastTestResult, Toast.LENGTH_SHORT).show()
-        }
-    }
-
     private fun exportLogs() {
         lifecycleScope.launch {
             val settings = prefs.get()
             val result = LogExporter.exportAndShare(this@MainActivity, settings, openShareSheet = true)
-            val msg = buildString {
-                append("Лог сохранён: ${result.file.name}")
-                if (result.downloadsPath != null) {
-                    append("\nDownloads/${result.downloadsPath}")
-                }
-            }
-            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            Toast.makeText(this@MainActivity, "Лог сохранён: ${result.file.name}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -213,7 +172,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val settings = prefs.get()
             LogExporter.copyReportToClipboard(this@MainActivity, settings)
-            Toast.makeText(this@MainActivity, "Логи скопированы в буфер обмена", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this@MainActivity, "Логи скопированы", Toast.LENGTH_SHORT).show()
         }
     }
 
