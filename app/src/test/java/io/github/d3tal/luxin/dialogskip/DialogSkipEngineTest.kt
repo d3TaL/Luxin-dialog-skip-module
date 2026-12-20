@@ -6,21 +6,25 @@ import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 class DialogSkipEngineTest {
 
     @Test
-    fun defaultIntervalIs100msAndAutoDetectEnabledByDefault() {
+    fun defaultIntervalIs100msAndAutoDetectAndAutoAdaptEnabledByDefault() {
         val defaults = ModulePrefs.defaultSettings()
         assertEquals(100, defaults.clickDelayMs)
         assertEquals(25, defaults.gestureDurationMs)
         assertEquals(0.72f, defaults.coordXPercent, 0.001f)
         assertEquals(0.64f, defaults.coordYPercent, 0.001f)
         assertTrue(defaults.autoDetectDialogue)
+        assertTrue(defaults.autoAdaptTapPoint)
         assertTrue(defaults.useMultiPointProbe)
         assertTrue(defaults.showTargetMarker)
     }
@@ -66,7 +70,6 @@ class DialogSkipEngineTest {
         val roiH = 110
         val pixels = IntArray(roiW * roiH) { 0xFF3A4554.toInt() }
 
-        // Draw synthetic Genshin top-left HUD at exact real coordinates (1560x720)
         drawCircleButton(pixels, roiW, roiH, cx = 180, cy = 39, r = 15, playTriangle = true)
         drawCircleButton(pixels, roiW, roiH, cx = 301, cy = 39, r = 15, playTriangle = false)
         drawCircleButton(pixels, roiW, roiH, cx = 363, cy = 39, r = 15, playTriangle = false)
@@ -86,17 +89,128 @@ class DialogSkipEngineTest {
         val roiH = 110
         val pixels = IntArray(roiW * roiH) { 0xFF425063.toInt() }
 
-        // Play icon dimmed (not bright), while Log + Eye + Speaker remain bright white
         drawCircleButton(pixels, roiW, roiH, cx = 301, cy = 39, r = 15, playTriangle = false)
         drawCircleButton(pixels, roiW, roiH, cx = 363, cy = 39, r = 15, playTriangle = false)
         drawCircleButton(pixels, roiW, roiH, cx = 425, cy = 39, r = 15, playTriangle = false)
 
         val startRes = DialogueHudDetector.detectFromRoi(pixels, 0, 0, roiW, roiH, fullW, fullH, startMode = true)
         val keepRes = DialogueHudDetector.detectFromRoi(pixels, 0, 0, roiW, roiH, fullW, fullH, startMode = false)
-        assertTrue("Expected choice screen start match: ${startRes.shortSummary()}", startRes.dialogueDetected)
-        assertTrue("Expected choice screen keep match: ${keepRes.shortSummary()}", keepRes.dialogueDetected)
+        assertTrue(startRes.dialogueDetected)
+        assertTrue(keepRes.dialogueDetected)
         assertFalse(startRes.playWithCompanion)
         assertEquals(3, startRes.companionChainLength)
+    }
+
+    @Test
+    fun bottomDiamondDetectsYellowAndCyanAcross720pAnd1080p() {
+        for ((fullW, fullH) in listOf(1560 to 720, 2340 to 1080)) {
+            val roiX = (fullW * 0.475f).toInt()
+            val roiY = (fullH * 0.835f).toInt()
+            val roiW = (fullW * 0.525f).toInt() - roiX
+            val roiH = (fullH * 0.990f).toInt() - roiY
+
+            // Yellow cutscene diamond at (50%, 94.8%)
+            val yellowPixels = IntArray(roiW * roiH) { 0xFF282D36.toInt() }
+            drawInvertedChevron(
+                pixels = yellowPixels,
+                roiW = roiW,
+                roiH = roiH,
+                cx = fullW / 2 - roiX,
+                topY = (fullH * 0.943f).roundToInt() - roiY,
+                halfW = (fullH * 0.0075f).roundToInt(),
+                height = (fullH * 0.0085f).roundToInt(),
+                color = 0xFFFEB807.toInt(),
+            )
+            val yRes = DialogueHudDetector.detectBottomDiamondFromRoi(yellowPixels, roiX, roiY, roiW, roiH, fullW, fullH)
+            assertNotNull("Yellow diamond should match at ${fullW}x${fullH}", yRes)
+            assertEquals(DialogueHudDetector.DiamondColor.YELLOW, yRes!!.color)
+            assertEquals(0.50f, yRes.cxPercent, 0.01f)
+
+            // Cyan popup diamond at (50%, 93.4%)
+            val cyanPixels = IntArray(roiW * roiH) { 0xFF283032.toInt() }
+            drawInvertedChevron(
+                pixels = cyanPixels,
+                roiW = roiW,
+                roiH = roiH,
+                cx = fullW / 2 - roiX,
+                topY = (fullH * 0.930f).roundToInt() - roiY,
+                halfW = (fullH * 0.0075f).roundToInt(),
+                height = (fullH * 0.0080f).roundToInt(),
+                color = 0xFF39F5FE.toInt(),
+            )
+            val cRes = DialogueHudDetector.detectBottomDiamondFromRoi(cyanPixels, roiX, roiY, roiW, roiH, fullW, fullH)
+            assertNotNull("Cyan diamond should match at ${fullW}x${fullH}", cRes)
+            assertEquals(DialogueHudDetector.DiamondColor.CYAN, cRes!!.color)
+            assertEquals(0.50f, cRes.cxPercent, 0.01f)
+        }
+    }
+
+    @Test
+    fun bottomDiamondRejectsSolidColorAndHorizontalShieldBar() {
+        val fullW = 1560
+        val fullH = 720
+        val roiX = (fullW * 0.475f).toInt()
+        val roiY = (fullH * 0.835f).toInt()
+        val roiW = (fullW * 0.525f).toInt() - roiX
+        val roiH = (fullH * 0.990f).toInt() - roiY
+
+        // Wide horizontal yellow bar (like shield/HP bar) must be rejected
+        val barPixels = IntArray(roiW * roiH) { 0xFF202530.toInt() }
+        for (y in 40..46) {
+            for (x in 5 until roiW - 5) {
+                barPixels[y * roiW + x] = 0xFFFEB807.toInt()
+            }
+        }
+        assertNull(DialogueHudDetector.detectBottomDiamondFromRoi(barPixels, roiX, roiY, roiW, roiH, fullW, fullH))
+
+        // Solid cyan water must be rejected
+        val solidCyan = IntArray(roiW * roiH) { 0xFF39F5FE.toInt() }
+        assertNull(DialogueHudDetector.detectBottomDiamondFromRoi(solidCyan, roiX, roiY, roiW, roiH, fullW, fullH))
+    }
+
+    @Test
+    fun autoTapTargetAdaptsRelativelyToChoicesGoldBarAndCutsceneDiamond() {
+        // 1) Choice pills -> aims directly at last/first choice pill, relative to aspect ratio
+        val choices = listOf(
+            DialogueHudDetector.ChoicePill(0.622f, 0.422f),
+            DialogueHudDetector.ChoicePill(0.622f, 0.511f),
+            DialogueHudDetector.ChoicePill(0.622f, 0.594f),
+        )
+        val lastAim = DialogueHudDetector.computeAutoTapTarget(
+            fullW = 1560, fullH = 720, hudMatched = true, diamond = null,
+            choices = choices, goldBarYPercent = 0.710f, choiceMode = ModulePrefs.ChoiceMode.PICK_LAST,
+        )!!
+        assertEquals(0.594f, lastAim.yPercent, 0.005f)
+        assertTrue(lastAim.xPercent in 0.68f..0.75f)
+        assertFalse(lastAim.pauseForManualChoice)
+
+        val ignoreAim = DialogueHudDetector.computeAutoTapTarget(
+            fullW = 1560, fullH = 720, hudMatched = true, diamond = null,
+            choices = choices, goldBarYPercent = 0.710f, choiceMode = ModulePrefs.ChoiceMode.IGNORE,
+        )!!
+        assertTrue(ignoreAim.pauseForManualChoice)
+
+        // 2) Plain dialogue with varying bottom bar height -> adapts proportionally above gold bar
+        val oneLineAim = DialogueHudDetector.computeAutoTapTarget(
+            fullW = 2340, fullH = 1080, hudMatched = true, diamond = null,
+            choices = emptyList(), goldBarYPercent = 0.774f, choiceMode = ModulePrefs.ChoiceMode.PICK_LAST,
+        )!!
+        val fourLineAim = DialogueHudDetector.computeAutoTapTarget(
+            fullW = 2340, fullH = 1080, hudMatched = true, diamond = null,
+            choices = emptyList(), goldBarYPercent = 0.710f, choiceMode = ModulePrefs.ChoiceMode.PICK_LAST,
+        )!!
+        assertEquals(0.664f, oneLineAim.yPercent, 0.005f)
+        assertEquals(0.600f, fourLineAim.yPercent, 0.005f)
+
+        // 3) Cutscene / tutorial popup with cyan diamond only -> aims safely on diamond
+        val cyan = DialogueHudDetector.DetectedDiamond(DialogueHudDetector.DiamondColor.CYAN, 0.50f, 0.934f, 0.60f, 1.0f)
+        val popupAim = DialogueHudDetector.computeAutoTapTarget(
+            fullW = 1560, fullH = 720, hudMatched = false, diamond = cyan,
+            choices = emptyList(), goldBarYPercent = null, choiceMode = ModulePrefs.ChoiceMode.PICK_LAST,
+        )!!
+        assertEquals(0.50f, popupAim.xPercent, 0.005f)
+        assertEquals(0.934f, popupAim.yPercent, 0.005f)
+        assertEquals("diamond_cyan", popupAim.reason)
     }
 
     @Test
@@ -130,6 +244,29 @@ class DialogSkipEngineTest {
         assertTrue("2 companions should keep an already-active unvoiced dialogue going", keepRes.dialogueDetected)
     }
 
+    private fun drawInvertedChevron(
+        pixels: IntArray,
+        roiW: Int,
+        roiH: Int,
+        cx: Int,
+        topY: Int,
+        halfW: Int,
+        height: Int,
+        color: Int,
+    ) {
+        for (dy in 0 until height) {
+            val y = topY + dy
+            if (y !in 0 until roiH) continue
+            val span = ((halfW * (height - dy)).toFloat() / height).roundToInt().coerceAtLeast(1)
+            for (dx in -span..span) {
+                val x = cx + dx
+                if (x in 0 until roiW) {
+                    pixels[y * roiW + x] = color
+                }
+            }
+        }
+    }
+
     private fun drawCircleButton(
         pixels: IntArray,
         roiW: Int,
@@ -150,10 +287,8 @@ class DialogSkipEngineTest {
                 val d = hypot(dx.toDouble(), dy.toDouble())
                 if (d <= r) {
                     val isGlyph = if (playTriangle) {
-                        // Right-pointing triangle ▶ (heavier on left side dx <= 0)
                         dx in -5..5 && abs(dy) <= ((5 - dx) * 0.65).toInt()
                     } else {
-                        // Symmetric inner icon (3 horizontal bars like ≡)
                         dx in -6..6 && (abs(dy) <= 1 || abs(dy) in 4..5)
                     }
                     pixels[y * roiW + x] = if (isGlyph) darkGlyph else white

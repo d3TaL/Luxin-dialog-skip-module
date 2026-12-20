@@ -71,6 +71,14 @@ object LogExporter {
             appendLine("A11y capability CAN_TAKE_SCREENSHOT: $canScreenshot")
             appendLine("A11y engine state: ${DialogSkipAccessibilityService.engineState.value}")
             appendLine("A11y dialogue active: ${DialogSkipAccessibilityService.dialogueDetected.value}")
+            val autoAim = DialogSkipAccessibilityService.autoTapTarget.value
+            appendLine(
+                "A11y auto-aim target: " + if (autoAim != null) {
+                    "X=${(autoAim.xPercent * 100).toInt()}% Y=${(autoAim.yPercent * 100).toInt()}% (${autoAim.reason}, pause=${autoAim.pauseForManualChoice})"
+                } else {
+                    "none"
+                },
+            )
             appendLine("A11y loop running: ${DialogSkipAccessibilityService.loopRunning.value}")
             appendLine("A11y last foreground pkg: ${DialogSkipAccessibilityService.lastForegroundPackage ?: "unknown"}")
             appendLine("Overlay permission: ${Settings.canDrawOverlays(context)}")
@@ -88,6 +96,7 @@ object LogExporter {
             appendLine("--- Settings ---")
             appendLine("enabled=${settings.enabled}")
             appendLine("autoDetectDialogue=${settings.autoDetectDialogue}")
+            appendLine("autoAdaptTapPoint=${settings.autoAdaptTapPoint}")
             appendLine("clickDelayMs=${settings.clickDelayMs}")
             appendLine("gestureDurationMs=${settings.gestureDurationMs}")
             appendLine("useMultiPointProbe=${settings.useMultiPointProbe}")

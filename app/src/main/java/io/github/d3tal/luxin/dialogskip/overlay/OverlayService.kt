@@ -46,6 +46,7 @@ import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
+import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -131,6 +132,7 @@ class OverlayService : Service() {
     private var a11yConnected: Boolean = false
     private var canTakeScreenshot: Boolean = false
     private var engineState: EngineState = EngineState.OFF
+    private var liveAutoTarget: DialogueHudDetector.AutoTapTarget? = null
 
     // Floating control pill (or collapsed mini-dot)
     private var pillView: View? = null
@@ -210,6 +212,14 @@ class OverlayService : Service() {
                 syncTargetMarker()
                 updatePanelStatsOnly()
                 updateNotification()
+            }
+        }
+
+        scope.launch {
+            DialogSkipAccessibilityService.autoTapTarget.collectLatest { target ->
+                liveAutoTarget = target
+                syncTargetMarker()
+                updatePanelStatsOnly()
             }
         }
 
@@ -710,7 +720,10 @@ class OverlayService : Service() {
 
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
         val sizePx = dp(52)
-        val (tapX, tapY) = screen.toTapPoint(currentSettings.coordXPercent, currentSettings.coordYPercent)
+        val useLiveAim = !editing && currentSettings.autoDetectDialogue && currentSettings.autoAdaptTapPoint && liveAutoTarget != null
+        val aimX = if (useLiveAim) liveAutoTarget!!.xPercent else currentSettings.coordXPercent
+        val aimY = if (useLiveAim) liveAutoTarget!!.yPercent else currentSettings.coordYPercent
+        val (tapX, tapY) = screen.toTapPoint(aimX, aimY)
         val posX = (tapX - sizePx / 2f).roundToInt()
         val posY = (tapY - sizePx / 2f).roundToInt()
         val activelyClicking = engineState == EngineState.AUTO_CLICKING || engineState == EngineState.MANUAL_CLICKING
@@ -847,6 +860,8 @@ class OverlayService : Service() {
         val screenshotWarningCard: View,
         val statsLabel: TextView,
         val switchAutoDetect: Switch,
+        val switchAutoAdapt: Switch,
+        val choiceChips: Map<ModulePrefs.ChoiceMode, TextView>,
         val intervalLabel: TextView,
         val intervalSeek: SeekBar,
         val intervalChips: Map<Int, TextView>,
@@ -972,14 +987,45 @@ class OverlayService : Service() {
         }
         content.addView(statsLabel)
 
-        // Section 0: Auto-detect dialogue by top-left ▶ icon
+        // Section 0: Auto-detect dialogue/cutscene/popup + relative height auto-adaptation
         val autoCard = makeSectionCard()
-        val switchAutoDetect = addSwitchRow(autoCard, "Авто-детектор диалога (▶ слева сверху)") { checked ->
+        val switchAutoDetect = addSwitchRow(autoCard, "Авто-детектор (▶, катсцены, ромб)") { checked ->
             scope.launch { prefs.setAutoDetectDialogue(checked) }
         }
+        val switchAutoAdapt = addSwitchRow(autoCard, "Автоподстройка под нижний бар и выбор") { checked ->
+            scope.launch { prefs.setAutoAdaptTapPoint(checked) }
+        }
         autoCard.addView(
-            makeSmallHint("Сам запускает 100мс клики при начале диалога (▶ / HUD) и сам останавливает после завершения."),
+            makeSmallHint("Видит ▶ слева сверху, жёлтый и голубой ромб снизу. Сам подстраивает высоту клика под 1–4 строки и варианты ответа."),
         )
+        val choiceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+        val choiceChips = LinkedHashMap<ModulePrefs.ChoiceMode, TextView>()
+        listOf(
+            ModulePrefs.ChoiceMode.PICK_LAST to "Последний",
+            ModulePrefs.ChoiceMode.PICK_FIRST to "Первый",
+            ModulePrefs.ChoiceMode.IGNORE to "Не трогать",
+        ).forEachIndexed { idx, (mode, label) ->
+            val chip = TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = dp(6)
+                }
+                setOnClickListener { scope.launch { prefs.setChoiceMode(mode) } }
+            }
+            choiceChips[mode] = chip
+            choiceRow.addView(chip)
+        }
+        autoCard.addView(choiceRow)
         content.addView(autoCard)
 
         // Section 1: Interval
@@ -1229,6 +1275,8 @@ class OverlayService : Service() {
             screenshotWarningCard = screenshotWarnCard,
             statsLabel = statsLabel,
             switchAutoDetect = switchAutoDetect,
+            switchAutoAdapt = switchAutoAdapt,
+            choiceChips = choiceChips,
             intervalLabel = intervalLabel,
             intervalSeek = intervalSeek,
             intervalChips = intervalChips,
@@ -1290,6 +1338,12 @@ class OverlayService : Service() {
 
             val s = currentSettings
             c.switchAutoDetect.isChecked = s.autoDetectDialogue
+            c.switchAutoAdapt.isChecked = s.autoAdaptTapPoint
+            c.choiceChips.forEach { (mode, chip) ->
+                val selected = s.choiceMode == mode
+                chip.background = roundedRect(if (selected) colorGold else colorNeutral, dp(8).toFloat())
+                chip.setTextColor(if (selected) colorOnGold else colorTextPrimary)
+            }
 
             val cps = 1000.0 / s.clickDelayMs.coerceAtLeast(1)
             c.intervalLabel.text = String.format(Locale.US, "Интервал: %d мс (%.1f/с)", s.clickDelayMs, cps)

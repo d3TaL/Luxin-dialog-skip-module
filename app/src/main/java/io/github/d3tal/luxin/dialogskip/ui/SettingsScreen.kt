@@ -212,10 +212,33 @@ fun SettingsScreen(
                         }
 
                         SwitchRow(
-                            title = "Авто-распознавание начала и конца диалога (▶ слева сверху)",
+                            title = "Авто-распознавание диалогов, катсцен и всплывашек (▶ / ромб)",
                             checked = settings.autoDetectDialogue,
                             onCheckedChange = { scope.launch { prefs.setAutoDetectDialogue(it) } },
                         )
+                        if (settings.autoDetectDialogue) {
+                            SwitchRow(
+                                title = "Автоподстройка точки клика под высоту бара и выбора",
+                                checked = settings.autoAdaptTapPoint,
+                                onCheckedChange = { scope.launch { prefs.setAutoAdaptTapPoint(it) } },
+                            )
+                            Text(
+                                "Выбор варианта ответа (для автоподстройки):",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ChoiceChip("Последний", settings.choiceMode == ModulePrefs.ChoiceMode.PICK_LAST) {
+                                    scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.PICK_LAST) }
+                                }
+                                ChoiceChip("Первый", settings.choiceMode == ModulePrefs.ChoiceMode.PICK_FIRST) {
+                                    scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.PICK_FIRST) }
+                                }
+                                ChoiceChip("Не трогать", settings.choiceMode == ModulePrefs.ChoiceMode.IGNORE) {
+                                    scope.launch { prefs.setChoiceMode(ModulePrefs.ChoiceMode.IGNORE) }
+                                }
+                            }
+                        }
 
                         Text(
                             "Статистика: успешно ${stats.completed} · отменено ${stats.cancelled} · ошибок ${stats.failed}",

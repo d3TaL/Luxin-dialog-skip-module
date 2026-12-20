@@ -84,6 +84,9 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         private val _dialogueDetected = MutableStateFlow(false)
         val dialogueDetected: StateFlow<Boolean> = _dialogueDetected.asStateFlow()
 
+        private val _autoTapTarget = MutableStateFlow<DialogueHudDetector.AutoTapTarget?>(null)
+        val autoTapTarget: StateFlow<DialogueHudDetector.AutoTapTarget?> = _autoTapTarget.asStateFlow()
+
         private val _engineState = MutableStateFlow(EngineState.OFF)
         val engineState: StateFlow<EngineState> = _engineState.asStateFlow()
 
@@ -197,9 +200,10 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 if (prev != s) {
                     DiagnosticLogStore.log(
                         "PREFS",
-                        "enabled=${s.enabled} autoDetect=${s.autoDetectDialogue} interval=${s.clickDelayMs}ms " +
-                            "stroke=${s.gestureDurationMs}ms pos=(${(s.coordXPercent * 100).toInt()}%,${(s.coordYPercent * 100).toInt()}%) " +
-                            "probe=${s.useMultiPointProbe} text=${s.useTextDetect} genshinOnly=${s.onlyInGenshin}",
+                        "enabled=${s.enabled} autoDetect=${s.autoDetectDialogue} autoAdapt=${s.autoAdaptTapPoint} " +
+                            "interval=${s.clickDelayMs}ms stroke=${s.gestureDurationMs}ms " +
+                            "pos=(${(s.coordXPercent * 100).toInt()}%,${(s.coordYPercent * 100).toInt()}%) " +
+                            "probe=${s.useMultiPointProbe} choice=${s.choiceMode} genshinOnly=${s.onlyInGenshin}",
                     )
                 }
                 reconcileEngineState(s)
@@ -268,6 +272,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         } else {
             stopDialogueWatcher("manual_mode")
             _dialogueDetected.value = false
+            _autoTapTarget.value = null
             _engineState.value = EngineState.MANUAL_CLICKING
             startClickLoopIfNeeded()
         }
@@ -277,6 +282,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         stopDialogueWatcher(reason)
         stopClickLoop(reason)
         _dialogueDetected.value = false
+        _autoTapTarget.value = null
         _engineState.value = EngineState.OFF
     }
 
@@ -320,6 +326,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                         if (dialogueActive) {
                             dialogueActive = false
                             _dialogueDetected.value = false
+                            _autoTapTarget.value = null
                             _engineState.value = EngineState.WATCHING
                             stopClickLoop("missing_screenshot_capability")
                         }
@@ -344,6 +351,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                             dialogueActive = false
                             consecutiveMisses = 0
                             _dialogueDetected.value = false
+                            _autoTapTarget.value = null
                             _engineState.value = EngineState.WATCHING
                             stopClickLoop("left_landscape")
                         }
@@ -355,7 +363,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                         lastSkipLog = null
                     }
 
-                    val outcome = captureAndAnalyze(startMode = !dialogueActive)
+                    val outcome = captureAndAnalyze(startMode = !dialogueActive, choiceMode = current.choiceMode)
                     when (outcome) {
                         is CaptureOutcome.Success -> {
                             val res = outcome.result
@@ -365,6 +373,20 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                             }
                             if (res.dialogueDetected) {
                                 consecutiveMisses = 0
+                                val prevAim = _autoTapTarget.value
+                                val nextAim = res.autoTapTarget
+                                _autoTapTarget.value = nextAim
+                                if (nextAim != null && (
+                                        prevAim == null ||
+                                            prevAim.reason != nextAim.reason ||
+                                            kotlin.math.abs(prevAim.yPercent - nextAim.yPercent) > 0.02f
+                                        )
+                                ) {
+                                    DiagnosticLogStore.log(
+                                        "VISION",
+                                        "Auto-aim -> X=${(nextAim.xPercent * 100).toInt()}% Y=${(nextAim.yPercent * 100).toInt()}% (${nextAim.reason})",
+                                    )
+                                }
                                 if (!dialogueActive) {
                                     dialogueActive = true
                                     _dialogueDetected.value = true
@@ -381,6 +403,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                                     dialogueActive = false
                                     consecutiveMisses = 0
                                     _dialogueDetected.value = false
+                                    _autoTapTarget.value = null
                                     _engineState.value = EngineState.WATCHING
                                     DiagnosticLogStore.log(
                                         "VISION",
@@ -414,6 +437,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 }
             } finally {
                 _dialogueDetected.value = false
+                _autoTapTarget.value = null
                 if (settings.enabled && settings.autoDetectDialogue) {
                     _engineState.value = EngineState.WATCHING
                 }
@@ -437,7 +461,10 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         data class Failed(val reason: String) : CaptureOutcome()
     }
 
-    private suspend fun captureAndAnalyze(startMode: Boolean): CaptureOutcome {
+    private suspend fun captureAndAnalyze(
+        startMode: Boolean,
+        choiceMode: ModulePrefs.ChoiceMode,
+    ): CaptureOutcome {
         return withTimeoutOrNull(2000L) {
             suspendCancellableCoroutine { cont ->
                 try {
@@ -446,7 +473,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                         visionExecutor,
                         object : TakeScreenshotCallback {
                             override fun onSuccess(screenshot: ScreenshotResult) {
-                                val outcome = processScreenshot(screenshot, startMode)
+                                val outcome = processScreenshot(screenshot, startMode, choiceMode)
                                 if (cont.isActive) cont.resume(outcome)
                             }
 
@@ -472,7 +499,11 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         } ?: CaptureOutcome.Failed("timeout_2000ms")
     }
 
-    private fun processScreenshot(screenshot: ScreenshotResult, startMode: Boolean): CaptureOutcome {
+    private fun processScreenshot(
+        screenshot: ScreenshotResult,
+        startMode: Boolean,
+        choiceMode: ModulePrefs.ChoiceMode,
+    ): CaptureOutcome {
         val hwBuffer = screenshot.hardwareBuffer
         try {
             val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
@@ -481,7 +512,11 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 val swBitmap = wrapped.copy(Bitmap.Config.ARGB_8888, false)
                     ?: return CaptureOutcome.Failed("bitmap_copy_null")
                 try {
-                    val result = DialogueHudDetector.detect(swBitmap, startMode = startMode)
+                    val result = DialogueHudDetector.detect(
+                        bitmap = swBitmap,
+                        startMode = startMode,
+                        choiceMode = choiceMode,
+                    )
                     return CaptureOutcome.Success(result)
                 } finally {
                     swBitmap.recycle()
@@ -497,7 +532,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * One-shot diagnostic test for dialogue HUD detection (callable from Overlay or MainActivity).
+     * One-shot diagnostic test for dialogue/cutscene/popup HUD detection.
      */
     fun forceTestDetect(onResult: (detected: Boolean, message: String) -> Unit) {
         scope.launch {
@@ -507,7 +542,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 onResult(false, msg)
                 return@launch
             }
-            val outcome = captureAndAnalyze(startMode = true)
+            val outcome = captureAndAnalyze(startMode = true, choiceMode = settings.choiceMode)
             when (outcome) {
                 is CaptureOutcome.Success -> {
                     val r = outcome.result
@@ -515,10 +550,13 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                         "(${ic.cx},${ic.cy} br=${(ic.ringBright * 100).toInt()}% dk=${(ic.coreDark * 100).toInt()}% play=${ic.isPlayShape})"
                     }
                     DiagnosticLogStore.log("VISION", "Manual detect test: ${r.shortSummary()} [$iconsDetail]")
+                    val aimPart = r.autoTapTarget?.let {
+                        " · цель ${(it.xPercent * 100).toInt()}%/${(it.yPercent * 100).toInt()}% (${it.reason})"
+                    }.orEmpty()
                     val msg = if (r.dialogueDetected) {
-                        "Диалог найден (${r.note}, иконок: ${r.totalIconsFound}, ${"%.1f".format(r.elapsedMs)}мс)"
+                        "Найдено: ${r.note}$aimPart (${"%.1f".format(r.elapsedMs)}мс)"
                     } else {
-                        "Диалог не найден (${r.note}, иконок: ${r.totalIconsFound}, ${r.width}×${r.height})"
+                        "Не найдено (${r.note}, иконок: ${r.totalIconsFound}, ${r.width}×${r.height})"
                     }
                     onResult(r.dialogueDetected, msg)
                 }
@@ -666,15 +704,38 @@ class DialogSkipAccessibilityService : AccessibilityService() {
             DiagnosticLogStore.log("SCREEN", "Orientation changed -> ${screen.summary()}")
         }
 
-        val effectiveY = resolveProbeY(current.coordYPercent, current.useMultiPointProbe, probeIndex++)
-        val (x, y) = screen.toTapPoint(current.coordXPercent, effectiveY)
+        val liveAuto = if (current.autoDetectDialogue && current.autoAdaptTapPoint) _autoTapTarget.value else null
+        if (liveAuto != null && liveAuto.pauseForManualChoice) {
+            DiagnosticLogStore.recordSkipped()
+            return
+        }
+
+        val effectiveX: Float
+        val effectiveY: Float
+        val clickReason: String
+        if (liveAuto != null) {
+            effectiveX = liveAuto.xPercent
+            val exactDetectedPoint = liveAuto.reason.startsWith("choice_") || liveAuto.reason.startsWith("diamond_")
+            effectiveY = if (exactDetectedPoint) {
+                liveAuto.yPercent
+            } else {
+                resolveProbeY(liveAuto.yPercent, current.useMultiPointProbe, probeIndex++)
+            }
+            clickReason = "auto:${liveAuto.reason}"
+        } else {
+            effectiveX = current.coordXPercent
+            effectiveY = resolveProbeY(current.coordYPercent, current.useMultiPointProbe, probeIndex++)
+            clickReason = "auto"
+        }
+
+        val (x, y) = screen.toTapPoint(effectiveX, effectiveY)
         val strokeMs = resolveStrokeDurationMs(current.gestureDurationMs, current.clickDelayMs)
         dispatchTapGesture(
             x = x,
             y = y,
             strokeMs = strokeMs,
             screenSummary = screen.summary(),
-            reason = "auto",
+            reason = clickReason,
             onResult = null,
         )
     }
@@ -762,7 +823,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                         sessionCompletedCount++
                         DiagnosticLogStore.recordCompleted(x, y, now)
 
-                        val shouldLog = reason != "auto" || sessionCompletedCount <= 15L || sessionCompletedCount % 25L == 0L
+                        val shouldLog = !reason.startsWith("auto") || sessionCompletedCount <= 15L || sessionCompletedCount % 25L == 0L
                         if (shouldLog) {
                             DiagnosticLogStore.log(
                                 "CLICK",
