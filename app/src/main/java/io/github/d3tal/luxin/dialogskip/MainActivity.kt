@@ -67,6 +67,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val a11yConnected by DialogSkipAccessibilityService.connected.collectAsState()
+            val canTakeScreenshot by DialogSkipAccessibilityService.canTakeScreenshot.collectAsState()
+            val engineState by DialogSkipAccessibilityService.engineState.collectAsState()
             val overlayRunning by OverlayService.isRunning.collectAsState()
             val stats by DiagnosticLogStore.stats.collectAsState()
             val logLines by DiagnosticLogStore.lines.collectAsState()
@@ -75,6 +77,8 @@ class MainActivity : ComponentActivity() {
                 prefs = prefs,
                 a11yEnabledInSystem = a11yEnabledInSystem,
                 a11yConnected = a11yConnected,
+                canTakeScreenshot = canTakeScreenshot,
+                engineState = engineState,
                 overlayPermGranted = overlayPerm,
                 overlayRunning = overlayRunning,
                 stats = stats,

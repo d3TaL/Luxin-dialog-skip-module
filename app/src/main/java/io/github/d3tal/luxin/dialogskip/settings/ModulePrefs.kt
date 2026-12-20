@@ -33,6 +33,7 @@ class ModulePrefs(private val context: Context) {
 
         fun defaultSettings(): Settings = Settings(
             enabled = false,
+            autoDetectDialogue = true,
             showOverlay = true,
             useTextDetect = false,
             useCoordFallback = true,
@@ -59,6 +60,7 @@ class ModulePrefs(private val context: Context) {
 
     private object Keys {
         val ENABLED = booleanPreferencesKey("enabled")
+        val AUTO_DETECT_DIALOGUE = booleanPreferencesKey("auto_detect_dialogue")
         val SHOW_OVERLAY = booleanPreferencesKey("show_overlay")
         val USE_TEXT_DETECT = booleanPreferencesKey("use_text_detect")
         val USE_COORD_FALLBACK = booleanPreferencesKey("use_coord_fallback")
@@ -76,6 +78,7 @@ class ModulePrefs(private val context: Context) {
     val settingsFlow: Flow<Settings> = context.dataStore.data.map { p ->
         Settings(
             enabled = p[Keys.ENABLED] ?: false,
+            autoDetectDialogue = p[Keys.AUTO_DETECT_DIALOGUE] ?: true,
             showOverlay = p[Keys.SHOW_OVERLAY] ?: true,
             useTextDetect = p[Keys.USE_TEXT_DETECT] ?: false,
             useCoordFallback = p[Keys.USE_COORD_FALLBACK] ?: true,
@@ -101,6 +104,10 @@ class ModulePrefs(private val context: Context) {
 
     suspend fun setEnabled(value: Boolean) {
         context.dataStore.edit { it[Keys.ENABLED] = value }
+    }
+
+    suspend fun setAutoDetectDialogue(value: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_DETECT_DIALOGUE] = value }
     }
 
     suspend fun setShowOverlay(value: Boolean) {
@@ -168,6 +175,7 @@ class ModulePrefs(private val context: Context) {
 
     data class Settings(
         val enabled: Boolean,
+        val autoDetectDialogue: Boolean,
         val showOverlay: Boolean,
         val useTextDetect: Boolean,
         val useCoordFallback: Boolean,

@@ -53,6 +53,7 @@ object LogExporter {
         val caps = service?.serviceInfo?.capabilities ?: 0
         val canGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
         val canRetrieve = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT) != 0
+        val canScreenshot = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
         val (tapX, tapY) = screen.toTapPoint(settings.coordXPercent, settings.coordYPercent)
 
         return buildString {
@@ -67,10 +68,15 @@ object LogExporter {
             appendLine("A11y service connected: ${service != null}")
             appendLine("A11y capability CAN_PERFORM_GESTURES: $canGestures (raw=0x${caps.toString(16)})")
             appendLine("A11y capability CAN_RETRIEVE_WINDOW_CONTENT: $canRetrieve")
+            appendLine("A11y capability CAN_TAKE_SCREENSHOT: $canScreenshot")
+            appendLine("A11y engine state: ${DialogSkipAccessibilityService.engineState.value}")
+            appendLine("A11y dialogue active: ${DialogSkipAccessibilityService.dialogueDetected.value}")
             appendLine("A11y loop running: ${DialogSkipAccessibilityService.loopRunning.value}")
             appendLine("A11y last foreground pkg: ${DialogSkipAccessibilityService.lastForegroundPackage ?: "unknown"}")
             appendLine("Overlay permission: ${Settings.canDrawOverlays(context)}")
             appendLine("Overlay running: ${OverlayService.isRunning.value}")
+            appendLine("Overlay collapsed: ${OverlayService.isCollapsed.value}")
+            appendLine("Overlay hidden: ${OverlayService.isOverlayHidden.value}")
             appendLine("Overlay panel open: ${OverlayService.isSettingsPanelOpen.get()}")
             appendLine("Target edit mode: ${OverlayService.isTargetEditMode.get()}")
             appendLine()
@@ -81,6 +87,7 @@ object LogExporter {
             appendLine()
             appendLine("--- Settings ---")
             appendLine("enabled=${settings.enabled}")
+            appendLine("autoDetectDialogue=${settings.autoDetectDialogue}")
             appendLine("clickDelayMs=${settings.clickDelayMs}")
             appendLine("gestureDurationMs=${settings.gestureDurationMs}")
             appendLine("useMultiPointProbe=${settings.useMultiPointProbe}")

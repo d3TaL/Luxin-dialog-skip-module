@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
@@ -43,6 +44,7 @@ import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.LogExporter
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
+import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,9 +64,11 @@ import kotlin.math.roundToInt
 
 /**
  * Floating overlay with:
- * - Compact draggable control pill (ON/OFF + live counter, target crosshair drag toggle, settings button)
+ * - Compact draggable control pill (AUTO/ON/OFF + live counter, target drag ◎, settings ⚙, collapse —)
+ * - Collapsed mini-dot mode (tiny translucent handle, hides crosshair; 1 tap expands back)
+ * - Full-hide mode (zero pixels on screen while auto-detect keeps running; restore from notification)
  * - Touch-transparent (or draggable when editing) target crosshair aligned 1:1 with dispatchGesture
- * - Full in-overlay settings panel (100ms presets, X/Y sliders, Genshin presets, test click, log export)
+ * - Full in-overlay settings panel (auto-detect, 100ms presets, X/Y sliders, test click/detect, log export)
  */
 class OverlayService : Service() {
 
@@ -75,10 +79,17 @@ class OverlayService : Service() {
 
         const val ACTION_SHOW = "io.github.d3tal.luxin.dialogskip.SHOW_OVERLAY"
         const val ACTION_HIDE = "io.github.d3tal.luxin.dialogskip.HIDE_OVERLAY"
+        const val ACTION_TOGGLE_VISIBILITY = "io.github.d3tal.luxin.dialogskip.TOGGLE_VISIBILITY"
         const val ACTION_TOGGLE_ENABLED = "io.github.d3tal.luxin.dialogskip.TOGGLE_ENABLED"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _isCollapsed = MutableStateFlow(false)
+        val isCollapsed: StateFlow<Boolean> = _isCollapsed.asStateFlow()
+
+        private val _isOverlayHidden = MutableStateFlow(false)
+        val isOverlayHidden: StateFlow<Boolean> = _isOverlayHidden.asStateFlow()
 
         val isSettingsPanelOpen = AtomicBoolean(false)
         val isTargetEditMode = AtomicBoolean(false)
@@ -103,6 +114,7 @@ class OverlayService : Service() {
     private val colorTextPrimary = Color.parseColor("#FFECE5D8")
     private val colorTextSecondary = Color.parseColor("#FFB5AEA0")
     private val colorGold = Color.parseColor("#FFD3BC8E")
+    private val colorAmber = Color.parseColor("#FFB58A3A")
     private val colorOnGold = Color.parseColor("#FF221C12")
     private val colorGreen = Color.parseColor("#FF388E3C")
     private val colorRed = Color.parseColor("#FFC62828")
@@ -117,10 +129,14 @@ class OverlayService : Service() {
     private var currentSettings: ModulePrefs.Settings = ModulePrefs.defaultSettings()
     private var currentStats: ClickStats = ClickStats()
     private var a11yConnected: Boolean = false
+    private var canTakeScreenshot: Boolean = false
+    private var engineState: EngineState = EngineState.OFF
 
-    // Floating control pill
+    // Floating control pill (or collapsed mini-dot)
     private var pillView: View? = null
     private var pillParams: WindowManager.LayoutParams? = null
+    private var pillExpandedRow: View? = null
+    private var pillCollapsedDot: TextView? = null
     private var pillToggleBtn: TextView? = null
     private var pillTargetBtn: TextView? = null
     private var pillSettingsBtn: TextView? = null
@@ -154,8 +170,10 @@ class OverlayService : Service() {
         displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
 
         createChannel()
-        startAsForeground(enabled = false)
+        startAsForeground()
         _isRunning.value = true
+        _isCollapsed.value = false
+        _isOverlayHidden.value = false
         DiagnosticLogStore.log(TAG, "OverlayService created")
 
         scope.launch {
@@ -174,6 +192,24 @@ class OverlayService : Service() {
                 a11yConnected = isConn
                 updatePillUi()
                 updatePanelUi()
+                updateNotification()
+            }
+        }
+
+        scope.launch {
+            DialogSkipAccessibilityService.canTakeScreenshot.collectLatest { canShot ->
+                canTakeScreenshot = canShot
+                updatePanelUi()
+            }
+        }
+
+        scope.launch {
+            DialogSkipAccessibilityService.engineState.collectLatest { state ->
+                engineState = state
+                updatePillUi()
+                syncTargetMarker()
+                updatePanelStatsOnly()
+                updateNotification()
             }
         }
 
@@ -182,6 +218,7 @@ class OverlayService : Service() {
                 currentStats = st
                 updatePillUi()
                 updatePanelStatsOnly()
+                updateNotification()
             }
         }
     }
@@ -189,22 +226,23 @@ class OverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_HIDE -> {
-                DiagnosticLogStore.log(TAG, "ACTION_HIDE received")
+                DiagnosticLogStore.log(TAG, "ACTION_HIDE received — stopping overlay service")
                 removeAllOverlayViews()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_VISIBILITY -> {
+                if (_isOverlayHidden.value || _isCollapsed.value) {
+                    restoreOverlayVisible()
+                } else {
+                    hideOverlayCompletely()
+                }
             }
             ACTION_TOGGLE_ENABLED -> {
                 toggleAutoclickFromUi()
             }
             ACTION_SHOW, null -> {
-                if (Settings.canDrawOverlays(this)) {
-                    showPillOverlay()
-                    syncTargetMarker()
-                } else {
-                    DiagnosticLogStore.warn(TAG, "SYSTEM_ALERT_WINDOW not granted; cannot show overlay")
-                    Toast.makeText(this, "Выдайте разрешение «Поверх других приложений»", Toast.LENGTH_SHORT).show()
-                }
+                restoreOverlayVisible()
             }
         }
         return START_STICKY
@@ -220,6 +258,8 @@ class OverlayService : Service() {
         removeAllOverlayViews()
         isSettingsPanelOpen.set(false)
         isTargetEditMode.set(false)
+        _isCollapsed.value = false
+        _isOverlayHidden.value = false
         _isRunning.value = false
         DiagnosticLogStore.log(TAG, "OverlayService destroyed")
         scope.cancel()
@@ -227,8 +267,50 @@ class OverlayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // Actions
+    // Actions & Hide/Collapse controls
     // ------------------------------------------------------------------
+
+    private fun restoreOverlayVisible() {
+        if (!Settings.canDrawOverlays(this)) {
+            DiagnosticLogStore.warn(TAG, "SYSTEM_ALERT_WINDOW not granted; cannot show overlay")
+            Toast.makeText(this, "Выдайте разрешение «Поверх других приложений»", Toast.LENGTH_SHORT).show()
+            return
+        }
+        _isOverlayHidden.value = false
+        _isCollapsed.value = false
+        showPillOverlay()
+        applyCollapsedState()
+        syncTargetMarker()
+        updateNotification()
+        DiagnosticLogStore.log(TAG, "Overlay shown (expanded)")
+    }
+
+    private fun setCollapsed(collapsed: Boolean) {
+        if (collapsed) {
+            if (isSettingsPanelOpen.get()) hideSettingsPanel()
+            if (isTargetEditMode.get()) setTargetEditMode(false)
+        }
+        _isCollapsed.value = collapsed
+        applyCollapsedState()
+        syncTargetMarker()
+        updateNotification()
+        DiagnosticLogStore.log(TAG, "Overlay collapsed=$collapsed")
+    }
+
+    private fun hideOverlayCompletely() {
+        hideSettingsPanel()
+        if (isTargetEditMode.get()) setTargetEditMode(false)
+        removeAllOverlayViews()
+        _isOverlayHidden.value = true
+        _isCollapsed.value = false
+        updateNotification()
+        DiagnosticLogStore.log(TAG, "Overlay hidden from screen (service & auto-detect stay active; restore via notification)")
+        Toast.makeText(
+            this,
+            "Оверлей скрыт. Вернуть можно из шторки уведомлений («Показать»).",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
 
     private fun toggleAutoclickFromUi() {
         scope.launch {
@@ -237,7 +319,7 @@ class OverlayService : Service() {
             if (wantEnabled && !DialogSkipAccessibilityService.isConnected()) {
                 DiagnosticLogStore.warn(
                     TAG,
-                    "Toggle ON blocked: AccessibilityService is not connected " +
+                    "Toggle ON blocked: AccessibilityService not connected " +
                         "(systemEnabled=${LogExporter.isAccessibilityEnabledInSystem(this@OverlayService)})",
                 )
                 Toast.makeText(
@@ -245,17 +327,31 @@ class OverlayService : Service() {
                     "Включите спец. возможности (Luxin Dialog Skip)",
                     Toast.LENGTH_LONG,
                 ).show()
-                showSettingsPanel()
+                if (!_isOverlayHidden.value) {
+                    if (_isCollapsed.value) setCollapsed(false)
+                    showSettingsPanel()
+                }
                 return@launch
             }
+            if (wantEnabled && s.autoDetectDialogue && !DialogSkipAccessibilityService.canTakeScreenshot.value) {
+                DiagnosticLogStore.warn(TAG, "Auto-detect enabled without CAPABILITY_CAN_TAKE_SCREENSHOT")
+                Toast.makeText(
+                    this@OverlayService,
+                    "Для авто-детекта перевключите спец. возможности (1 раз) или выключите «Авто по ▶»",
+                    Toast.LENGTH_LONG,
+                ).show()
+                if (!_isOverlayHidden.value) {
+                    if (_isCollapsed.value) setCollapsed(false)
+                    showSettingsPanel()
+                }
+            }
             if (wantEnabled) {
-                // Close settings/edit mode automatically so clicking begins right away
                 if (isSettingsPanelOpen.get()) hideSettingsPanel()
                 if (isTargetEditMode.get()) setTargetEditMode(false)
             }
             prefs.setEnabled(wantEnabled)
             DialogSkipAccessibilityService.enabled.set(wantEnabled)
-            DiagnosticLogStore.log(TAG, "Overlay toggle -> enabled=$wantEnabled")
+            DiagnosticLogStore.log(TAG, "Overlay toggle -> enabled=$wantEnabled autoDetect=${s.autoDetectDialogue}")
         }
     }
 
@@ -278,10 +374,7 @@ class OverlayService : Service() {
             Toast.makeText(this, "Служба спец. возможностей не подключена", Toast.LENGTH_SHORT).show()
             return
         }
-        val wasPanelOpen = isSettingsPanelOpen.get()
-        if (wasPanelOpen) {
-            hideSettingsPanel()
-        }
+        if (isSettingsPanelOpen.get()) hideSettingsPanel()
         scope.launch {
             delay(120L)
             svc.forceTestClick { ok, message ->
@@ -290,12 +383,29 @@ class OverlayService : Service() {
         }
     }
 
+    private fun triggerTestDetect() {
+        val svc = DialogSkipAccessibilityService.instance
+        if (svc == null) {
+            Toast.makeText(this, "Служба спец. возможностей не подключена", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isSettingsPanelOpen.get()) hideSettingsPanel()
+        scope.launch {
+            delay(150L)
+            svc.forceTestDetect { detected, message ->
+                Toast.makeText(
+                    this@OverlayService,
+                    if (detected) "✓ $message" else "✗ $message",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
     private fun exportLogsFromOverlay() {
         scope.launch {
             val s = prefs.get()
-            if (isSettingsPanelOpen.get()) {
-                hideSettingsPanel()
-            }
+            if (isSettingsPanelOpen.get()) hideSettingsPanel()
             val result = LogExporter.exportAndShare(this@OverlayService, s, openShareSheet = true)
             val msg = buildString {
                 append("Лог сохранён: ${result.file.name}")
@@ -332,7 +442,7 @@ class OverlayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // 1. Compact Floating Control Pill
+    // 1. Compact Floating Control Pill + Collapsed Mini-Dot
     // ------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
@@ -340,7 +450,10 @@ class OverlayService : Service() {
         if (pillView != null) return
 
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
-        val container = LinearLayout(this).apply {
+        val wrapper = FrameLayout(this)
+
+        // Expanded pill bar
+        val expandedRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = roundedRect(colorBg, dp(20).toFloat(), colorBorder, dp(1))
@@ -351,49 +464,77 @@ class OverlayService : Service() {
             text = "⋮"
             setTextColor(colorTextSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(3), dp(4), dp(3), dp(4))
         }
 
         val toggleBtn = TextView(this).apply {
             text = "OFF"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             minWidth = dp(52)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(9), dp(6), dp(9), dp(6))
             background = roundedRect(colorNeutral, dp(14).toFloat())
         }
 
         val targetBtn = TextView(this).apply {
             text = "◎"
             setTextColor(colorTextPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
-            minWidth = dp(34)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
+            minWidth = dp(32)
+            setPadding(dp(7), dp(5), dp(7), dp(5))
             background = roundedRect(colorCard, dp(14).toFloat())
         }
 
         val settingsBtn = TextView(this).apply {
             text = "⚙"
             setTextColor(colorTextPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
-            minWidth = dp(34)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
+            minWidth = dp(32)
+            setPadding(dp(7), dp(5), dp(7), dp(5))
             background = roundedRect(colorCard, dp(14).toFloat())
         }
 
-        val gap = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { marginStart = dp(5) }
+        val collapseBtn = TextView(this).apply {
+            text = "—"
+            setTextColor(colorTextSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minWidth = dp(30)
+            setPadding(dp(7), dp(5), dp(7), dp(5))
+            background = roundedRect(colorCard, dp(14).toFloat())
+        }
 
-        container.addView(handle)
-        container.addView(toggleBtn)
-        container.addView(targetBtn, gap)
-        container.addView(settingsBtn, LinearLayout.LayoutParams(gap))
+        fun gapParams() = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(4) }
+
+        expandedRow.addView(handle)
+        expandedRow.addView(toggleBtn)
+        expandedRow.addView(targetBtn, gapParams())
+        expandedRow.addView(settingsBtn, gapParams())
+        expandedRow.addView(collapseBtn, gapParams())
+
+        // Collapsed mini-dot (unobtrusive, semi-transparent, 1 tap to expand)
+        val dotSize = dp(32)
+        val collapsedDot = TextView(this).apply {
+            text = "•"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            alpha = 0.55f
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dotSize, dotSize)
+        }
+
+        wrapper.addView(expandedRow)
+        wrapper.addView(collapsedDot)
 
         attachPillDragOrClick(handle, onClick = null)
         attachPillDragOrClick(toggleBtn, onClick = { toggleAutoclickFromUi() })
@@ -409,6 +550,8 @@ class OverlayService : Service() {
                 showSettingsPanel()
             }
         })
+        attachPillDragOrClick(collapseBtn, onClick = { setCollapsed(true) })
+        attachPillDragOrClick(collapsedDot, onClick = { setCollapsed(false) })
 
         val lp = createOverlayLayoutParams(
             width = WindowManager.LayoutParams.WRAP_CONTENT,
@@ -416,42 +559,83 @@ class OverlayService : Service() {
             touchable = true,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (screen.width * 0.68f).toInt().coerceAtLeast(dp(12))
-            y = (screen.height * 0.05f).toInt().coerceAtLeast(dp(24))
+            x = (screen.width * 0.66f).toInt().coerceAtLeast(dp(12))
+            y = (screen.height * 0.04f).toInt().coerceAtLeast(dp(16))
         }
 
-        pillView = container
+        pillView = wrapper
         pillParams = lp
+        pillExpandedRow = expandedRow
+        pillCollapsedDot = collapsedDot
         pillToggleBtn = toggleBtn
         pillTargetBtn = targetBtn
         pillSettingsBtn = settingsBtn
 
-        safeAddView(container, lp)
+        safeAddView(wrapper, lp)
+        applyCollapsedState()
         updatePillUi()
         DiagnosticLogStore.log(TAG, "Control pill shown at (${lp.x},${lp.y}) screen=${screen.summary()}")
+    }
+
+    private fun applyCollapsedState() {
+        val collapsed = _isCollapsed.value
+        pillExpandedRow?.visibility = if (collapsed) View.GONE else View.VISIBLE
+        pillCollapsedDot?.visibility = if (collapsed) View.VISIBLE else View.GONE
+        updatePillUi()
+        pillView?.let { v ->
+            pillParams?.let { lp ->
+                val screen = ScreenMetricsHelper.getScreenMetrics(this)
+                val maxX = (screen.width - dp(36)).coerceAtLeast(0)
+                val maxY = (screen.height - dp(36)).coerceAtLeast(0)
+                lp.x = lp.x.coerceIn(0, maxX)
+                lp.y = lp.y.coerceIn(0, maxY)
+                safeUpdateViewLayout(v, lp)
+            }
+        }
     }
 
     private fun updatePillUi() {
         val toggle = pillToggleBtn ?: return
         val target = pillTargetBtn ?: return
         val gear = pillSettingsBtn ?: return
+        val dot = pillCollapsedDot
 
+        val count = currentStats.completed
         when {
             !a11yConnected -> {
                 toggle.text = "!A11Y"
                 toggle.background = roundedRect(colorRed, dp(14).toFloat())
                 toggle.setTextColor(Color.WHITE)
+                dot?.text = "!"
+                dot?.background = roundedRect(colorRed, dp(16).toFloat(), colorBorder, dp(1))
             }
-            currentSettings.enabled -> {
-                val count = currentStats.completed
+            !currentSettings.enabled -> {
+                toggle.text = if (currentSettings.autoDetectDialogue) "AUTO" else "OFF"
+                toggle.background = roundedRect(colorNeutral, dp(14).toFloat())
+                toggle.setTextColor(colorTextSecondary)
+                dot?.text = "○"
+                dot?.background = roundedRect(colorNeutral, dp(16).toFloat(), colorBorder, dp(1))
+            }
+            engineState == EngineState.AUTO_CLICKING -> {
+                toggle.text = if (count > 0) "▶ $count" else "▶ ON"
+                toggle.background = roundedRect(colorGreen, dp(14).toFloat())
+                toggle.setTextColor(Color.WHITE)
+                dot?.text = "▶"
+                dot?.background = roundedRect(colorGreen, dp(16).toFloat(), colorBorder, dp(1))
+            }
+            engineState == EngineState.WATCHING -> {
+                toggle.text = "AUTO"
+                toggle.background = roundedRect(colorAmber, dp(14).toFloat())
+                toggle.setTextColor(Color.WHITE)
+                dot?.text = "A"
+                dot?.background = roundedRect(colorAmber, dp(16).toFloat(), colorBorder, dp(1))
+            }
+            else -> {
                 toggle.text = if (count > 0) "ON $count" else "ON"
                 toggle.background = roundedRect(colorGreen, dp(14).toFloat())
                 toggle.setTextColor(Color.WHITE)
-            }
-            else -> {
-                toggle.text = "OFF"
-                toggle.background = roundedRect(colorNeutral, dp(14).toFloat())
-                toggle.setTextColor(colorTextPrimary)
+                dot?.text = "●"
+                dot?.background = roundedRect(colorGreen, dp(16).toFloat(), colorBorder, dp(1))
             }
         }
 
@@ -489,13 +673,11 @@ class OverlayService : Service() {
                     MotionEvent.ACTION_MOVE -> {
                         val dx = (event.rawX - touchX).toInt()
                         val dy = (event.rawY - touchY).toInt()
-                        if (abs(dx) > slop || abs(dy) > slop) {
-                            dragged = true
-                        }
+                        if (abs(dx) > slop || abs(dy) > slop) dragged = true
                         if (dragged) {
                             val screen = ScreenMetricsHelper.getScreenMetrics(this@OverlayService)
-                            val maxX = (screen.width - root.width.coerceAtLeast(dp(120))).coerceAtLeast(0)
-                            val maxY = (screen.height - root.height.coerceAtLeast(dp(40))).coerceAtLeast(0)
+                            val maxX = (screen.width - root.width.coerceAtLeast(dp(32))).coerceAtLeast(0)
+                            val maxY = (screen.height - root.height.coerceAtLeast(dp(32))).coerceAtLeast(0)
                             lp.x = (startX + dx).coerceIn(0, maxX)
                             lp.y = (startY + dy).coerceIn(0, maxY)
                             safeUpdateViewLayout(root, lp)
@@ -503,9 +685,7 @@ class OverlayService : Service() {
                         return true
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (!dragged) {
-                            onClick?.invoke()
-                        }
+                        if (!dragged) onClick?.invoke()
                         return true
                     }
                 }
@@ -515,13 +695,14 @@ class OverlayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // 2. Target Crosshair Marker (touch-through normally, draggable in edit mode)
+    // 2. Target Crosshair Marker (hidden automatically when collapsed or hidden!)
     // ------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
     private fun syncTargetMarker() {
         val editing = isTargetEditMode.get()
-        val shouldShow = Settings.canDrawOverlays(this) && (currentSettings.showTargetMarker || editing)
+        val overlayVisible = !_isOverlayHidden.value && !_isCollapsed.value
+        val shouldShow = Settings.canDrawOverlays(this) && (editing || (overlayVisible && currentSettings.showTargetMarker))
         if (!shouldShow) {
             removeTargetMarker()
             return
@@ -532,6 +713,7 @@ class OverlayService : Service() {
         val (tapX, tapY) = screen.toTapPoint(currentSettings.coordXPercent, currentSettings.coordYPercent)
         val posX = (tapX - sizePx / 2f).roundToInt()
         val posY = (tapY - sizePx / 2f).roundToInt()
+        val activelyClicking = engineState == EngineState.AUTO_CLICKING || engineState == EngineState.MANUAL_CLICKING
 
         val existing = targetView
         val existingLp = targetParams
@@ -539,7 +721,7 @@ class OverlayService : Service() {
             val marker = CrosshairView(this)
             marker.configure(
                 editing = editing,
-                active = currentSettings.enabled && a11yConnected,
+                active = activelyClicking && a11yConnected,
                 probeEnabled = currentSettings.useMultiPointProbe,
             )
             val lp = createOverlayLayoutParams(
@@ -558,7 +740,7 @@ class OverlayService : Service() {
         } else {
             existing.configure(
                 editing = editing,
-                active = currentSettings.enabled && a11yConnected,
+                active = activelyClicking && a11yConnected,
                 probeEnabled = currentSettings.useMultiPointProbe,
             )
             val touchableFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -639,7 +821,6 @@ class OverlayService : Service() {
                                 Toast.LENGTH_SHORT,
                             ).show()
                         } else {
-                            // Short tap on target locks it back
                             setTargetEditMode(false)
                         }
                         return true
@@ -663,7 +844,9 @@ class OverlayService : Service() {
     private class PanelControls(
         val statusBadge: TextView,
         val a11yWarningCard: View,
+        val screenshotWarningCard: View,
         val statsLabel: TextView,
+        val switchAutoDetect: Switch,
         val intervalLabel: TextView,
         val intervalSeek: SeekBar,
         val intervalChips: Map<Int, TextView>,
@@ -682,7 +865,7 @@ class OverlayService : Service() {
         if (!Settings.canDrawOverlays(this)) return
 
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
-        val panelWidth = min(dp(320), (screen.width * 0.92f).toInt())
+        val panelWidth = min(dp(330), (screen.width * 0.92f).toInt())
         val maxScrollHeight = (screen.height * 0.72f).toInt().coerceAtLeast(dp(180))
 
         val root = LinearLayout(this).apply {
@@ -720,19 +903,16 @@ class OverlayService : Service() {
         header.addView(closeBtn)
         root.addView(header)
 
-        // Scrollable content (critical for landscape 720px height!)
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) }
         }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(content)
 
-        // A11y disconnected warning card
+        // Warning 1: A11y disconnected
         val warningCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedRect(Color.parseColor("#FF3B1B1E"), dp(10).toFloat(), colorRed, dp(1))
@@ -758,13 +938,49 @@ class OverlayService : Service() {
         )
         content.addView(warningCard)
 
-        // Stats line
+        // Warning 2: Missing screenshot capability after APK update
+        val screenshotWarnCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedRect(Color.parseColor("#FF3A2D15"), dp(10).toFloat(), colorAmber, dp(1))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = sectionParams()
+        }
+        screenshotWarnCard.addView(
+            TextView(this).apply {
+                text = "Для авто-детекта по иконке ▶ перевключите «Luxin Dialog Skip» в спец. возможностях 1 раз."
+                setTextColor(Color.parseColor("#FFFFE0B2"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            },
+        )
+        screenshotWarnCard.addView(
+            makeActionButton("Открыть спец. возможности", colorAmber, Color.WHITE) {
+                openAccessibilitySettings()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            },
+        )
+        content.addView(screenshotWarnCard)
+
+        // Stats strip
         val statsLabel = TextView(this).apply {
             setTextColor(colorTextSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dp(2), dp(2), dp(2), dp(6))
         }
         content.addView(statsLabel)
+
+        // Section 0: Auto-detect dialogue by top-left ▶ icon
+        val autoCard = makeSectionCard()
+        val switchAutoDetect = addSwitchRow(autoCard, "Авто-детектор диалога (▶ слева сверху)") { checked ->
+            scope.launch { prefs.setAutoDetectDialogue(checked) }
+        }
+        autoCard.addView(
+            makeSmallHint("Сам запускает 100мс клики при начале диалога (▶ / HUD) и сам останавливает после завершения."),
+        )
+        content.addView(autoCard)
 
         // Section 1: Interval
         val intervalCard = makeSectionCard()
@@ -794,9 +1010,7 @@ class OverlayService : Service() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     if (idx > 0) marginStart = dp(6)
                 }
-                setOnClickListener {
-                    scope.launch { prefs.setClickDelayMs(ms) }
-                }
+                setOnClickListener { scope.launch { prefs.setClickDelayMs(ms) } }
             }
             intervalChips[ms] = chip
             chipRow.addView(chip)
@@ -872,7 +1086,7 @@ class OverlayService : Service() {
         coordCard.addView(presetRow)
 
         val xSeek = makeSeekBar(
-            max = 96, // 2%..98%
+            max = 96,
             onProgress = { p, fromUser ->
                 if (!fromUser || updatingPanelUi) return@makeSeekBar
                 val pctX = (2 + p) / 100f
@@ -880,12 +1094,10 @@ class OverlayService : Service() {
                 val (px, py) = sc.toTapPoint(pctX, currentSettings.coordYPercent)
                 coordLabel.text = "Точка: X ${2 + p}% · Y ${(currentSettings.coordYPercent * 100).toInt()}% (${px.toInt()}×${py.toInt()})"
             },
-            onStop = { p ->
-                scope.launch { prefs.setCoordXPercent((2 + p) / 100f) }
-            },
+            onStop = { p -> scope.launch { prefs.setCoordXPercent((2 + p) / 100f) } },
         )
         val ySeek = makeSeekBar(
-            max = 96, // 2%..98%
+            max = 96,
             onProgress = { p, fromUser ->
                 if (!fromUser || updatingPanelUi) return@makeSeekBar
                 val pctY = (2 + p) / 100f
@@ -893,9 +1105,7 @@ class OverlayService : Service() {
                 val (px, py) = sc.toTapPoint(currentSettings.coordXPercent, pctY)
                 coordLabel.text = "Точка: X ${(currentSettings.coordXPercent * 100).toInt()}% · Y ${2 + p}% (${px.toInt()}×${py.toInt()})"
             },
-            onStop = { p ->
-                scope.launch { prefs.setCoordYPercent((2 + p) / 100f) }
-            },
+            onStop = { p -> scope.launch { prefs.setCoordYPercent((2 + p) / 100f) } },
         )
         coordCard.addView(makeSmallHint("X (горизонталь, 2%–98%)"))
         coordCard.addView(xSeek)
@@ -919,7 +1129,7 @@ class OverlayService : Service() {
         }
         content.addView(switchesCard)
 
-        // Section 4: Test & Export Logs & Utility
+        // Section 4: Diagnostics, Hide, Logs
         val actionsCard = makeSectionCard()
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row1.addView(
@@ -928,7 +1138,14 @@ class OverlayService : Service() {
             },
         )
         row1.addView(
-            makeActionButton("Экспорт логов", colorGold, colorOnGold) { exportLogsFromOverlay() }.apply {
+            makeActionButton("Тест ▶", colorAmber, Color.WHITE) { triggerTestDetect() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(6)
+                }
+            },
+        )
+        row1.addView(
+            makeActionButton("Экспорт лога", colorGold, colorOnGold) { exportLogsFromOverlay() }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = dp(6)
                 }
@@ -944,19 +1161,40 @@ class OverlayService : Service() {
             ).apply { topMargin = dp(6) }
         }
         row2.addView(
-            makeActionButton("Копир. лог", colorNeutral, colorTextPrimary) { copyLogsFromOverlay() }.apply {
+            makeActionButton("Свернуть —", colorNeutral, colorTextPrimary) { setCollapsed(true) }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             },
         )
         row2.addView(
+            makeActionButton("Скрыть экран", colorNeutral, colorGold) { hideOverlayCompletely() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(6)
+                }
+            },
+        )
+        actionsCard.addView(row2)
+
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+        row3.addView(
+            makeActionButton("Копир. лог", colorNeutral, colorTextPrimary) { copyLogsFromOverlay() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        row3.addView(
             makeActionButton("Приложение", colorNeutral, colorTextPrimary) { openMainApp() }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = dp(6)
                 }
             },
         )
-        row2.addView(
-            makeActionButton("Скрыть", Color.parseColor("#FF4A2525"), Color.parseColor("#FFFFCDD2")) {
+        row3.addView(
+            makeActionButton("Выйти", Color.parseColor("#FF4A2525"), Color.parseColor("#FFFFCDD2")) {
                 removeAllOverlayViews()
                 stopSelf()
             }.apply {
@@ -965,10 +1203,9 @@ class OverlayService : Service() {
                 }
             },
         )
-        actionsCard.addView(row2)
+        actionsCard.addView(row3)
         content.addView(actionsCard)
 
-        // Cap ScrollView height cleanly for landscape screens
         val boundedScrollContainer = object : FrameLayout(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val maxHSpec = MeasureSpec.makeMeasureSpec(maxScrollHeight, MeasureSpec.AT_MOST)
@@ -989,7 +1226,9 @@ class OverlayService : Service() {
         panelControls = PanelControls(
             statusBadge = statusBadge,
             a11yWarningCard = warningCard,
+            screenshotWarningCard = screenshotWarnCard,
             statsLabel = statsLabel,
+            switchAutoDetect = switchAutoDetect,
             intervalLabel = intervalLabel,
             intervalSeek = intervalSeek,
             intervalChips = intervalChips,
@@ -1027,12 +1266,31 @@ class OverlayService : Service() {
         val c = panelControls ?: return
         updatingPanelUi = true
         try {
-            c.statusBadge.text = if (a11yConnected) "A11Y OK" else "A11Y ВЫКЛ"
-            c.statusBadge.background = roundedRect(if (a11yConnected) colorGreen else colorRed, dp(8).toFloat())
+            c.statusBadge.text = when {
+                !a11yConnected -> "A11Y ВЫКЛ"
+                engineState == EngineState.AUTO_CLICKING -> "ДИАЛОГ ▶"
+                engineState == EngineState.WATCHING -> "ЖДУ ▶"
+                engineState == EngineState.MANUAL_CLICKING -> "РУЧНОЙ ON"
+                else -> "A11Y OK"
+            }
+            c.statusBadge.background = roundedRect(
+                when {
+                    !a11yConnected -> colorRed
+                    engineState == EngineState.AUTO_CLICKING || engineState == EngineState.MANUAL_CLICKING -> colorGreen
+                    engineState == EngineState.WATCHING -> colorAmber
+                    else -> colorNeutral
+                },
+                dp(8).toFloat(),
+            )
             c.statusBadge.setTextColor(Color.WHITE)
+
             c.a11yWarningCard.visibility = if (a11yConnected) View.GONE else View.VISIBLE
+            c.screenshotWarningCard.visibility =
+                if (a11yConnected && currentSettings.autoDetectDialogue && !canTakeScreenshot) View.VISIBLE else View.GONE
 
             val s = currentSettings
+            c.switchAutoDetect.isChecked = s.autoDetectDialogue
+
             val cps = 1000.0 / s.clickDelayMs.coerceAtLeast(1)
             c.intervalLabel.text = String.format(Locale.US, "Интервал: %d мс (%.1f/с)", s.clickDelayMs, cps)
             if (activeSeekBars == 0) {
@@ -1069,8 +1327,14 @@ class OverlayService : Service() {
         val c = panelControls ?: return
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
         val st = currentStats
+        val stateStr = when (engineState) {
+            EngineState.OFF -> "выкл"
+            EngineState.WATCHING -> "жду диалог"
+            EngineState.AUTO_CLICKING -> "кликаю диалог"
+            EngineState.MANUAL_CLICKING -> "ручной"
+        }
         c.statsLabel.text =
-            "Кликов: ${st.completed} · Отмен: ${st.cancelled} · Ошибок: ${st.failed} | ${screen.width}×${screen.height}"
+            "Режим: $stateStr · Кликов: ${st.completed} · Отмен: ${st.cancelled} | ${screen.width}×${screen.height}"
     }
 
     // ------------------------------------------------------------------
@@ -1081,8 +1345,8 @@ class OverlayService : Service() {
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
         pillView?.let { root ->
             pillParams?.let { lp ->
-                val maxX = (screen.width - root.width.coerceAtLeast(dp(120))).coerceAtLeast(0)
-                val maxY = (screen.height - root.height.coerceAtLeast(dp(40))).coerceAtLeast(0)
+                val maxX = (screen.width - root.width.coerceAtLeast(dp(36))).coerceAtLeast(0)
+                val maxY = (screen.height - root.height.coerceAtLeast(dp(36))).coerceAtLeast(0)
                 lp.x = lp.x.coerceIn(0, maxX)
                 lp.y = lp.y.coerceIn(0, maxY)
                 safeUpdateViewLayout(root, lp)
@@ -1090,7 +1354,6 @@ class OverlayService : Service() {
         }
         syncTargetMarker()
         if (panelView != null) {
-            // Recreate panel so maxHeight matches new portrait/landscape bounds cleanly
             hideSettingsPanel()
             showSettingsPanel()
         }
@@ -1102,6 +1365,8 @@ class OverlayService : Service() {
         pillView?.let { safeRemoveView(it) }
         pillView = null
         pillParams = null
+        pillExpandedRow = null
+        pillCollapsedDot = null
         pillToggleBtn = null
         pillTargetBtn = null
         pillSettingsBtn = null
@@ -1176,10 +1441,10 @@ class OverlayService : Service() {
         TextView(this).apply {
             text = label
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(7), dp(8), dp(7), dp(8))
             background = roundedRect(bg, dp(8).toFloat())
             setOnClickListener { onClick() }
         }
@@ -1198,10 +1463,10 @@ class OverlayService : Service() {
         onStop: (progress: Int) -> Unit,
     ): SeekBar = SeekBar(this).apply {
         this.max = max
-        val goldTint = android.content.res.ColorStateList.valueOf(colorGold)
+        val goldTint = ColorStateList.valueOf(colorGold)
         progressTintList = goldTint
         thumbTintList = goldTint
-        progressBackgroundTintList = android.content.res.ColorStateList.valueOf(colorNeutral)
+        progressBackgroundTintList = ColorStateList.valueOf(colorNeutral)
         setOnTouchListener { v, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                 v.parent?.requestDisallowInterceptTouchEvent(true)
@@ -1237,18 +1502,16 @@ class OverlayService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val sw = Switch(this).apply {
-            thumbTintList = android.content.res.ColorStateList(
+            thumbTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                 intArrayOf(colorGold, Color.parseColor("#FFB5AEA0")),
             )
-            trackTintList = android.content.res.ColorStateList(
+            trackTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                 intArrayOf(Color.parseColor("#88D3BC8E"), colorNeutral),
             )
             setOnCheckedChangeListener { _, isChecked ->
-                if (!updatingPanelUi) {
-                    onToggle(isChecked)
-                }
+                if (!updatingPanelUi) onToggle(isChecked)
             }
         }
         row.addView(tv)
@@ -1317,19 +1580,16 @@ class OverlayService : Service() {
             ringPaint.strokeWidth = dp(if (editing) 3 else 2).toFloat()
             canvas.drawCircle(cx, cy, radius, ringPaint)
 
-            // Crosshair ticks
             val tick = dp(6).toFloat()
             canvas.drawLine(cx - radius - dp(2), cy, cx - radius + tick, cy, ringPaint)
             canvas.drawLine(cx + radius - tick, cy, cx + radius + dp(2), cy, ringPaint)
             canvas.drawLine(cx, cy - radius - dp(2), cx, cy - radius + tick, ringPaint)
             canvas.drawLine(cx, cy + radius - tick, cx, cy + radius + dp(2), ringPaint)
 
-            // Center dot
             dotPaint.color = if (editing) Color.WHITE else mainColor
             dotPaint.alpha = if (editing) 255 else 210
             canvas.drawCircle(cx, cy, dp(3).toFloat(), dotPaint)
 
-            // Upper/lower probe markers when ±2% Y-spread is enabled
             if (probeEnabled) {
                 dotPaint.alpha = if (editing) 220 else 150
                 val spreadPx = dp(11).toFloat()
@@ -1340,7 +1600,7 @@ class OverlayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // Notification
+    // Notification (with Toggle, Show/Hide overlay, and Stop actions)
     // ------------------------------------------------------------------
 
     private fun createChannel() {
@@ -1355,8 +1615,8 @@ class OverlayService : Service() {
         }
     }
 
-    private fun startAsForeground(enabled: Boolean) {
-        val notif = buildNotification(enabled)
+    private fun startAsForeground() {
+        val notif = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -1366,10 +1626,10 @@ class OverlayService : Service() {
 
     private fun updateNotification() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification(currentSettings.enabled))
+        nm.notify(NOTIF_ID, buildNotification())
     }
 
-    private fun buildNotification(enabled: Boolean): Notification {
+    private fun buildNotification(): Notification {
         val open = PendingIntent.getActivity(
             this,
             0,
@@ -1382,25 +1642,35 @@ class OverlayService : Service() {
             Intent(this, OverlayService::class.java).setAction(ACTION_TOGGLE_ENABLED),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val hide = PendingIntent.getService(
+        val toggleVis = PendingIntent.getService(
             this,
             2,
+            Intent(this, OverlayService::class.java).setAction(ACTION_TOGGLE_VISIBILITY),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            3,
             Intent(this, OverlayService::class.java).setAction(ACTION_HIDE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+
+        val statusText = when {
+            !currentSettings.enabled -> getString(R.string.overlay_notification_text_off)
+            engineState == EngineState.AUTO_CLICKING -> "Диалог активен: кликаю (${currentSettings.clickDelayMs} мс · ${currentStats.completed})"
+            engineState == EngineState.WATCHING -> "Авто-ожидание диалога (иконка ▶)"
+            else -> "${getString(R.string.overlay_notification_text_on)} (${currentSettings.clickDelayMs} мс · ${currentStats.completed})"
+        }
+        val visLabel = if (_isOverlayHidden.value || _isCollapsed.value) "Показать" else "Скрыть"
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.overlay_notification_title))
-            .setContentText(
-                if (enabled) {
-                    "${getString(R.string.overlay_notification_text_on)} (${currentSettings.clickDelayMs} мс · кликов: ${currentStats.completed})"
-                } else {
-                    getString(R.string.overlay_notification_text_off)
-                },
-            )
+            .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(open)
-            .addAction(0, if (enabled) "Выкл" else "Вкл", toggle)
-            .addAction(0, "Скрыть", hide)
+            .addAction(0, if (currentSettings.enabled) "Выкл" else "Вкл", toggle)
+            .addAction(0, visLabel, toggleVis)
+            .addAction(0, "Закрыть", stopIntent)
             .setOngoing(true)
             .setSilent(true)
             .build()

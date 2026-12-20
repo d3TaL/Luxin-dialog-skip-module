@@ -56,6 +56,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.d3tal.luxin.dialogskip.diagnostics.ClickStats
+import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -82,6 +83,8 @@ fun SettingsScreen(
     prefs: ModulePrefs,
     a11yEnabledInSystem: Boolean,
     a11yConnected: Boolean,
+    canTakeScreenshot: Boolean,
+    engineState: EngineState,
     overlayPermGranted: Boolean,
     overlayRunning: Boolean,
     stats: ClickStats,
@@ -117,11 +120,18 @@ fun SettingsScreen(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val a11yFullyReady = a11yEnabledInSystem && a11yConnected && (!settings.autoDetectDialogue || canTakeScreenshot)
                 StatusCard(
                     title = "Служба спец. возможностей",
-                    ok = a11yEnabledInSystem && a11yConnected,
-                    okText = "Включена и подключена (готова к кликам)",
+                    ok = a11yFullyReady,
+                    okText = if (canTakeScreenshot) {
+                        "Подключена · клики и авто-распознавание диалогов готовы"
+                    } else {
+                        "Подключена (ручной режим)"
+                    },
                     badText = when {
+                        a11yConnected && settings.autoDetectDialogue && !canTakeScreenshot ->
+                            "Нужен доступ к скриншоту для авто-детекта ▶: выключите и заново включите службу 1 раз"
                         a11yEnabledInSystem && !a11yConnected ->
                             "Включена в системе, но процесс не подключён — выключите и включите её заново"
                         else ->
@@ -135,7 +145,7 @@ fun SettingsScreen(
                     title = "Плавающий оверлей",
                     ok = overlayPermGranted,
                     okText = if (overlayRunning) {
-                        "Разрешение выдано · оверлей активен (настройки доступны по ⚙)"
+                        "Разрешение выдано · оверлей активен (⚙ настройки · — свернуть)"
                     } else {
                         "Разрешение выдано · оверлей скрыт"
                     },
@@ -149,16 +159,17 @@ fun SettingsScreen(
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Плавающая панель поверх игры", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Кнопка ON/OFF, перемещение цели ◎ и все настройки + экспорт логов ⚙ доступны прямо поверх Genshin Impact.",
+                            "На панели: AUTO/ON, цель ◎, настройки ⚙ и сворачивание — в компактную точку. " +
+                                "Полное скрытие с экрана доступно в ⚙ или в уведомлении (авто-детектор продолжит работать).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = onStartOverlay, enabled = overlayPermGranted) {
-                                Text(if (overlayRunning) "Показать ещё раз" else "Показать оверлей")
+                                Text(if (overlayRunning) "Показать / развернуть" else "Показать оверлей")
                             }
                             OutlinedButton(onClick = onStopOverlay, enabled = overlayRunning) {
-                                Text("Скрыть")
+                                Text("Закрыть")
                             }
                         }
                         SwitchRow(
@@ -169,7 +180,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // Main enable switch + gesture self-test
+                // Main enable switch + auto-detect mode + gesture self-test
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
@@ -178,12 +189,16 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text("Автоклик включён", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    if (settings.enabled) {
-                                        "Активен (на паузе пока открыт этот экран; начнёт кликать при переходе в игру)"
-                                    } else {
-                                        "Пауза"
+                                    if (settings.autoDetectDialogue) "Авто-пропуск диалогов" else "Ручной автоклик",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Text(
+                                    when {
+                                        !settings.enabled -> "Выключен"
+                                        engineState == EngineState.AUTO_CLICKING -> "Диалог найден — кликаю!"
+                                        engineState == EngineState.WATCHING -> "Жду иконку ▶ слева сверху в игре"
+                                        else -> "Активен (на паузе пока открыт этот экран)"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -195,6 +210,12 @@ fun SettingsScreen(
                                 enabled = a11yConnected,
                             )
                         }
+
+                        SwitchRow(
+                            title = "Авто-распознавание начала и конца диалога (▶ слева сверху)",
+                            checked = settings.autoDetectDialogue,
+                            onCheckedChange = { scope.launch { prefs.setAutoDetectDialogue(it) } },
+                        )
 
                         Text(
                             "Статистика: успешно ${stats.completed} · отменено ${stats.cancelled} · ошибок ${stats.failed}",

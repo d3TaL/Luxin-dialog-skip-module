@@ -4,10 +4,12 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import io.github.d3tal.luxin.dialogskip.MainActivity
@@ -15,6 +17,7 @@ import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
 import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
+import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,21 +30,36 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.math.max
 
 /**
- * Timer-driven autoclicker AccessibilityService for Genshin Impact dialogue skip.
+ * Timer-driven autoclicker AccessibilityService with automatic Genshin dialogue HUD detection.
  *
- * Unlike event-only accessibility services (which receive zero events from Unity's SurfaceView),
- * this service runs a dedicated coroutine ticker at the configured interval (default 100 ms)
- * whenever enabled, using real physical screen dimensions in the current display orientation.
+ * Modes:
+ * - Auto-detect (`autoDetectDialogue = true`): watches top-left dialogue HUD via API 30+
+ *   `takeScreenshot()`. Automatically starts 100ms clicking when Play (▶) / dialogue HUD appears
+ *   and automatically stops clicking when the dialogue ends.
+ * - Manual (`autoDetectDialogue = false`): clicks continuously at the configured interval while ON.
  */
 class DialogSkipAccessibilityService : AccessibilityService() {
+
+    enum class EngineState {
+        OFF,
+        WATCHING,
+        AUTO_CLICKING,
+        MANUAL_CLICKING,
+    }
 
     companion object {
         private const val TAG = "A11Y"
         private const val PENDING_WATCHDOG_MS = 600L
+        private const val AUTO_STOP_CONSECUTIVE_MISSES = 2
 
         @Volatile
         var instance: DialogSkipAccessibilityService? = null
@@ -57,8 +75,17 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         private val _connected = MutableStateFlow(false)
         val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
+        private val _canTakeScreenshot = MutableStateFlow(false)
+        val canTakeScreenshot: StateFlow<Boolean> = _canTakeScreenshot.asStateFlow()
+
         private val _loopRunning = MutableStateFlow(false)
         val loopRunning: StateFlow<Boolean> = _loopRunning.asStateFlow()
+
+        private val _dialogueDetected = MutableStateFlow(false)
+        val dialogueDetected: StateFlow<Boolean> = _dialogueDetected.asStateFlow()
+
+        private val _engineState = MutableStateFlow(EngineState.OFF)
+        val engineState: StateFlow<EngineState> = _engineState.asStateFlow()
 
         private val _pauseReason = MutableStateFlow<String?>(null)
         val pauseReason: StateFlow<String?> = _pauseReason.asStateFlow()
@@ -74,7 +101,6 @@ class DialogSkipAccessibilityService : AccessibilityService() {
 
         fun isConnected(): Boolean = instance != null
 
-        /** Texts that look like player choice / leave options (RU + EN). */
         private val CHOICE_HINTS = listOf(
             "мне нужно идти", "у меня сейчас нет времени", "нет времени",
             "до свидания", "пока", "оставить", "отказаться",
@@ -82,7 +108,6 @@ class DialogSkipAccessibilityService : AccessibilityService() {
             "насчёт", "что ты", "я тоже", "ого,",
         )
 
-        /** Explicit continue / confirm labels. */
         private val CONTINUE_LABELS = listOf(
             "продолжить", "пропустить", "далее", "continue", "skip", "next",
         )
@@ -114,17 +139,23 @@ class DialogSkipAccessibilityService : AccessibilityService() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val visionExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "DialogSkipVision").apply { isDaemon = true }
+    }
     private lateinit var prefs: ModulePrefs
 
     @Volatile
     private var settings: ModulePrefs.Settings = ModulePrefs.defaultSettings()
 
     private var clickLoopJob: Job? = null
+    private var watcherJob: Job? = null
     private val pendingClick = AtomicBoolean(false)
     private var pendingSinceMs = 0L
     private var probeIndex = 0
     private var sessionCompletedCount = 0L
     private var lastLoggedRotation = -1
+    private var screenshotPollIntervalMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) 450L else 1050L
+    private var loggedFirstScreenshotSize = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -134,17 +165,26 @@ class DialogSkipAccessibilityService : AccessibilityService() {
 
         val caps = serviceInfo?.capabilities ?: 0
         val canGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        val canShot = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+        _canTakeScreenshot.value = canShot
+
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
         lastLoggedRotation = screen.rotation
         DiagnosticLogStore.log(
             TAG,
-            "onServiceConnected SDK=${Build.VERSION.SDK_INT} canPerformGestures=$canGestures " +
-                "(caps=0x${caps.toString(16)}) screen=${screen.summary()}",
+            "onServiceConnected SDK=${Build.VERSION.SDK_INT} canGestures=$canGestures " +
+                "canScreenshot=$canShot (caps=0x${caps.toString(16)}) screen=${screen.summary()}",
         )
         if (!canGestures) {
             DiagnosticLogStore.error(
                 TAG,
                 "CAPABILITY_CAN_PERFORM_GESTURES is FALSE — clicks will fail! Re-enable AccessibilityService.",
+            )
+        }
+        if (!canShot) {
+            DiagnosticLogStore.warn(
+                TAG,
+                "CAPABILITY_CAN_TAKE_SCREENSHOT is FALSE — toggle AccessibilityService off/on once to enable auto-detect.",
             )
         }
 
@@ -153,38 +193,38 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 val prev = settings
                 settings = s
                 enabled.set(s.enabled)
+                refreshScreenshotCapability()
                 if (prev != s) {
                     DiagnosticLogStore.log(
                         "PREFS",
-                        "enabled=${s.enabled} interval=${s.clickDelayMs}ms stroke=${s.gestureDurationMs}ms " +
-                            "pos=(${(s.coordXPercent * 100).toInt()}%,${(s.coordYPercent * 100).toInt()}%) " +
+                        "enabled=${s.enabled} autoDetect=${s.autoDetectDialogue} interval=${s.clickDelayMs}ms " +
+                            "stroke=${s.gestureDurationMs}ms pos=(${(s.coordXPercent * 100).toInt()}%,${(s.coordYPercent * 100).toInt()}%) " +
                             "probe=${s.useMultiPointProbe} text=${s.useTextDetect} genshinOnly=${s.onlyInGenshin}",
                     )
                 }
-                if (s.enabled) {
-                    startClickLoopIfNeeded()
-                } else {
-                    stopClickLoop("settings.enabled=false")
-                }
+                reconcileEngineState(s)
             }
         }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         DiagnosticLogStore.warn(TAG, "onUnbind called — service disconnecting")
-        stopClickLoop("onUnbind")
+        stopAllLoops("onUnbind")
         _connected.value = false
+        _canTakeScreenshot.value = false
         instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         DiagnosticLogStore.warn(TAG, "onDestroy called")
-        stopClickLoop("onDestroy")
+        stopAllLoops("onDestroy")
         _connected.value = false
+        _canTakeScreenshot.value = false
         _pauseReason.value = null
         instance = null
         scope.cancel()
+        visionExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -208,11 +248,299 @@ class DialogSkipAccessibilityService : AccessibilityService() {
     }
 
     // ------------------------------------------------------------------
-    // Timer-driven autoclick loop
+    // Engine state reconciliation (Manual vs Auto-detect)
+    // ------------------------------------------------------------------
+
+    private fun refreshScreenshotCapability(): Boolean {
+        val caps = serviceInfo?.capabilities ?: 0
+        val canShot = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+        _canTakeScreenshot.value = canShot
+        return canShot
+    }
+
+    private fun reconcileEngineState(s: ModulePrefs.Settings) {
+        if (!s.enabled) {
+            stopAllLoops("settings.enabled=false")
+            return
+        }
+        if (s.autoDetectDialogue) {
+            startDialogueWatcherIfNeeded()
+        } else {
+            stopDialogueWatcher("manual_mode")
+            _dialogueDetected.value = false
+            _engineState.value = EngineState.MANUAL_CLICKING
+            startClickLoopIfNeeded()
+        }
+    }
+
+    private fun stopAllLoops(reason: String) {
+        stopDialogueWatcher(reason)
+        stopClickLoop(reason)
+        _dialogueDetected.value = false
+        _engineState.value = EngineState.OFF
+    }
+
+    // ------------------------------------------------------------------
+    // Dialogue HUD Watcher (API 30+ AccessibilityService.takeScreenshot)
+    // ------------------------------------------------------------------
+
+    private fun startDialogueWatcherIfNeeded() {
+        if (!enabled.get() || !settings.autoDetectDialogue) return
+        if (watcherJob?.isActive == true) return
+
+        // Stop any leftover manual click loop until dialogue HUD is confirmed
+        if (!_dialogueDetected.value) {
+            stopClickLoop("entering_auto_watch")
+            _engineState.value = EngineState.WATCHING
+        }
+
+        DiagnosticLogStore.log(
+            "VISION",
+            "Watcher started (poll=${screenshotPollIntervalMs}ms, canScreenshot=${refreshScreenshotCapability()})",
+        )
+
+        watcherJob = scope.launch {
+            var dialogueActive = false
+            var consecutiveMisses = 0
+            var warnedNoCap = false
+            var lastSkipLog: String? = null
+
+            try {
+                while (isActive && enabled.get() && settings.autoDetectDialogue) {
+                    val current = settings
+
+                    if (!refreshScreenshotCapability()) {
+                        if (!warnedNoCap) {
+                            DiagnosticLogStore.error(
+                                "VISION",
+                                "Cannot watch dialogue: CAPABILITY_CAN_TAKE_SCREENSHOT is false. Re-enable AccessibilityService.",
+                            )
+                            warnedNoCap = true
+                        }
+                        if (dialogueActive) {
+                            dialogueActive = false
+                            _dialogueDetected.value = false
+                            _engineState.value = EngineState.WATCHING
+                            stopClickLoop("missing_screenshot_capability")
+                        }
+                        delay(1500L)
+                        continue
+                    }
+                    warnedNoCap = false
+
+                    val pause = computePauseReason(current)
+                    val screen = ScreenMetricsHelper.getScreenMetrics(this@DialogSkipAccessibilityService)
+                    val skipReason = when {
+                        pause != null -> pause
+                        !screen.isLandscape -> "portrait_screen"
+                        else -> null
+                    }
+                    if (skipReason != null) {
+                        if (skipReason != lastSkipLog) {
+                            DiagnosticLogStore.log("VISION", "Watch paused: $skipReason")
+                            lastSkipLog = skipReason
+                        }
+                        if (dialogueActive && skipReason == "portrait_screen") {
+                            dialogueActive = false
+                            consecutiveMisses = 0
+                            _dialogueDetected.value = false
+                            _engineState.value = EngineState.WATCHING
+                            stopClickLoop("left_landscape")
+                        }
+                        delay(400L)
+                        continue
+                    }
+                    if (lastSkipLog != null) {
+                        DiagnosticLogStore.log("VISION", "Watch resumed (was: $lastSkipLog)")
+                        lastSkipLog = null
+                    }
+
+                    val outcome = captureAndAnalyze(startMode = !dialogueActive)
+                    when (outcome) {
+                        is CaptureOutcome.Success -> {
+                            val res = outcome.result
+                            if (!loggedFirstScreenshotSize) {
+                                loggedFirstScreenshotSize = true
+                                DiagnosticLogStore.log("VISION", "First capture: ${res.shortSummary()}")
+                            }
+                            if (res.dialogueDetected) {
+                                consecutiveMisses = 0
+                                if (!dialogueActive) {
+                                    dialogueActive = true
+                                    _dialogueDetected.value = true
+                                    _engineState.value = EngineState.AUTO_CLICKING
+                                    DiagnosticLogStore.log(
+                                        "VISION",
+                                        "DIALOGUE STARTED -> auto-click ON (${res.shortSummary()})",
+                                    )
+                                    startClickLoopIfNeeded()
+                                }
+                            } else if (dialogueActive) {
+                                consecutiveMisses++
+                                if (consecutiveMisses >= AUTO_STOP_CONSECUTIVE_MISSES) {
+                                    dialogueActive = false
+                                    consecutiveMisses = 0
+                                    _dialogueDetected.value = false
+                                    _engineState.value = EngineState.WATCHING
+                                    DiagnosticLogStore.log(
+                                        "VISION",
+                                        "DIALOGUE ENDED -> auto-click OFF (${res.shortSummary()})",
+                                    )
+                                    stopClickLoop("dialogue_ended")
+                                } else {
+                                    DiagnosticLogStore.log(
+                                        "VISION",
+                                        "Dialogue HUD miss $consecutiveMisses/$AUTO_STOP_CONSECUTIVE_MISSES (${res.shortSummary()})",
+                                    )
+                                }
+                            }
+                        }
+                        is CaptureOutcome.RateLimited -> {
+                            val next = max(screenshotPollIntervalMs + 150L, 1100L).coerceAtMost(1500L)
+                            if (next != screenshotPollIntervalMs) {
+                                screenshotPollIntervalMs = next
+                                DiagnosticLogStore.warn(
+                                    "VISION",
+                                    "Screenshot rate-limited (code 5) -> adjusted poll interval to ${screenshotPollIntervalMs}ms",
+                                )
+                            }
+                        }
+                        is CaptureOutcome.Failed -> {
+                            DiagnosticLogStore.warn("VISION", "Screenshot failed: ${outcome.reason}")
+                        }
+                    }
+
+                    delay(screenshotPollIntervalMs)
+                }
+            } finally {
+                _dialogueDetected.value = false
+                if (settings.enabled && settings.autoDetectDialogue) {
+                    _engineState.value = EngineState.WATCHING
+                }
+                DiagnosticLogStore.log("VISION", "Watcher stopped")
+            }
+        }
+    }
+
+    private fun stopDialogueWatcher(reason: String) {
+        val job = watcherJob
+        watcherJob = null
+        if (job != null) {
+            DiagnosticLogStore.log("VISION", "Stopping watcher: $reason")
+            job.cancel()
+        }
+    }
+
+    private sealed class CaptureOutcome {
+        data class Success(val result: DialogueHudDetector.DetectionResult) : CaptureOutcome()
+        data object RateLimited : CaptureOutcome()
+        data class Failed(val reason: String) : CaptureOutcome()
+    }
+
+    private suspend fun captureAndAnalyze(startMode: Boolean): CaptureOutcome {
+        return withTimeoutOrNull(2000L) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        visionExecutor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: ScreenshotResult) {
+                                val outcome = processScreenshot(screenshot, startMode)
+                                if (cont.isActive) cont.resume(outcome)
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                val outcome = when (errorCode) {
+                                    ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> CaptureOutcome.RateLimited
+                                    ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> {
+                                        _canTakeScreenshot.value = false
+                                        CaptureOutcome.Failed("NO_ACCESSIBILITY_ACCESS (code=$errorCode)")
+                                    }
+                                    else -> CaptureOutcome.Failed("errorCode=$errorCode")
+                                }
+                                if (cont.isActive) cont.resume(outcome)
+                            }
+                        },
+                    )
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resume(CaptureOutcome.Failed("${t.javaClass.simpleName}: ${t.message}"))
+                    }
+                }
+            }
+        } ?: CaptureOutcome.Failed("timeout_2000ms")
+    }
+
+    private fun processScreenshot(screenshot: ScreenshotResult, startMode: Boolean): CaptureOutcome {
+        val hwBuffer = screenshot.hardwareBuffer
+        try {
+            val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                ?: return CaptureOutcome.Failed("wrapHardwareBuffer_null")
+            try {
+                val swBitmap = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: return CaptureOutcome.Failed("bitmap_copy_null")
+                try {
+                    val result = DialogueHudDetector.detect(swBitmap, startMode = startMode)
+                    return CaptureOutcome.Success(result)
+                } finally {
+                    swBitmap.recycle()
+                }
+            } finally {
+                wrapped.recycle()
+            }
+        } catch (t: Throwable) {
+            return CaptureOutcome.Failed("${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            runCatching { hwBuffer.close() }
+        }
+    }
+
+    /**
+     * One-shot diagnostic test for dialogue HUD detection (callable from Overlay or MainActivity).
+     */
+    fun forceTestDetect(onResult: (detected: Boolean, message: String) -> Unit) {
+        scope.launch {
+            if (!refreshScreenshotCapability()) {
+                val msg = "Нет доступа к скриншоту (перевключите спец. возможности)"
+                DiagnosticLogStore.warn("VISION", "Manual detect test blocked: $msg")
+                onResult(false, msg)
+                return@launch
+            }
+            val outcome = captureAndAnalyze(startMode = true)
+            when (outcome) {
+                is CaptureOutcome.Success -> {
+                    val r = outcome.result
+                    val iconsDetail = r.icons.joinToString { ic ->
+                        "(${ic.cx},${ic.cy} br=${(ic.ringBright * 100).toInt()}% dk=${(ic.coreDark * 100).toInt()}% play=${ic.isPlayShape})"
+                    }
+                    DiagnosticLogStore.log("VISION", "Manual detect test: ${r.shortSummary()} [$iconsDetail]")
+                    val msg = if (r.dialogueDetected) {
+                        "Диалог найден (${r.note}, иконок: ${r.totalIconsFound}, ${"%.1f".format(r.elapsedMs)}мс)"
+                    } else {
+                        "Диалог не найден (${r.note}, иконок: ${r.totalIconsFound}, ${r.width}×${r.height})"
+                    }
+                    onResult(r.dialogueDetected, msg)
+                }
+                is CaptureOutcome.RateLimited -> {
+                    DiagnosticLogStore.warn("VISION", "Manual detect test rate-limited")
+                    onResult(false, "Слишком частый скриншот — повторите через 1 сек")
+                }
+                is CaptureOutcome.Failed -> {
+                    DiagnosticLogStore.error("VISION", "Manual detect test failed: ${outcome.reason}")
+                    onResult(false, "Ошибка скриншота: ${outcome.reason}")
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Timer-driven autoclick loop (default 100ms)
     // ------------------------------------------------------------------
 
     private fun startClickLoopIfNeeded() {
         if (!enabled.get()) return
+        if (settings.autoDetectDialogue && !_dialogueDetected.value) return
         if (clickLoopJob?.isActive == true) return
 
         sessionCompletedCount = 0L
@@ -223,7 +551,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         val (tapX, tapY) = screen.toTapPoint(initial.coordXPercent, initial.coordYPercent)
         DiagnosticLogStore.log(
             "LOOP",
-            "Started: interval=${initial.clickDelayMs}ms stroke=${initial.gestureDurationMs}ms " +
+            "Started (${_engineState.value}): interval=${initial.clickDelayMs}ms stroke=${initial.gestureDurationMs}ms " +
                 "target=(${tapX.toInt()},${tapY.toInt()}) screen=${screen.summary()}",
         )
 
@@ -232,6 +560,9 @@ class DialogSkipAccessibilityService : AccessibilityService() {
             try {
                 while (isActive && enabled.get()) {
                     val current = settings
+                    if (current.autoDetectDialogue && !_dialogueDetected.value) {
+                        break
+                    }
                     val intervalMs = current.clickDelayMs
                         .coerceIn(ModulePrefs.MIN_CLICK_DELAY_MS, ModulePrefs.MAX_CLICK_DELAY_MS)
                         .toLong()
@@ -321,7 +652,6 @@ class DialogSkipAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Optional accessibility text detection (off by default because Genshin is Unity SurfaceView)
         if (current.useTextDetect) {
             if (tryClickAccessibilityTextNode(current)) {
                 return
@@ -351,7 +681,6 @@ class DialogSkipAccessibilityService : AccessibilityService() {
 
     /**
      * Fires a single immediate gesture tap for diagnostics/testing.
-     * If [explicitX] and [explicitY] are provided, taps there; otherwise taps configured coordinates.
      */
     fun forceTestClick(
         explicitX: Float? = null,
@@ -372,7 +701,6 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 "TEST",
                 "Test tap requested at (${x.toInt()},${y.toInt()}) stroke=${strokeMs}ms screen=${screen.summary()}",
             )
-            // Clear stale pending flag before manual test click
             pendingClick.set(false)
             dispatchTapGesture(
                 x = x,
@@ -418,9 +746,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         pendingSinceMs = SystemClock.elapsedRealtime()
         val dispatchStart = pendingSinceMs
 
-        val path = Path().apply {
-            moveTo(x, y)
-        }
+        val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, strokeMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
