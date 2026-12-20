@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Luxin Dialog Skip</string>
+
+    <!-- Module identity (shown by Luxin, not hardcoded there) -->
+    <string name="module_title">Пропуск диалогов</string>
+    <string name="module_short_title">Skip</string>
+    <string name="module_description">Автоматически нажимает кнопку продолжения в диалогах Genshin Impact</string>
+
+    <string name="accessibility_service_summary">Пропуск диалогов Genshin</string>
+    <string name="accessibility_service_description">Позволяет модулю Luxin обнаруживать кнопки диалогов и выполнять клик. Работает только когда вы сами включили пропуск.</string>
+
+    <string name="overlay_notification_title">Luxin Dialog Skip</string>
+    <string name="overlay_notification_text_on">Пропуск диалогов: ВКЛ</string>
+    <string name="overlay_notification_text_off">Пропуск диалогов: ВЫКЛ</string>
+
+    <string name="permission_overlay_title">Разрешение оверлея</string>
+    <string name="permission_overlay_body">Нужно разрешение «Поверх других приложений», чтобы показывать плавающую кнопку.</string>
+    <string name="permission_a11y_title">Служба спец. возможностей</string>
+    <string name="permission_a11y_body">Включите «Luxin Dialog Skip» в настройках спец. возможностей. Без этого клики невозможны.</string>
+
+    <string name="settings_enabled">Пропуск включён</string>
+    <string name="settings_delay">Задержка между кликами (мс)</string>
+    <string name="settings_use_text_detect">Искать кнопки по тексту</string>
+    <string name="settings_use_coord_fallback">Клик по координатам (fallback)</string>
+    <string name="settings_coord_x_percent">X (% от ширины)</string>
+    <string name="settings_coord_y_percent">Y (% от высоты)</string>
+    <string name="settings_show_overlay">Показывать плавающую кнопку</string>
+    <string name="settings_open_a11y">Открыть настройки спец. возможностей</string>
+    <string name="settings_open_overlay_perm">Открыть разрешение оверлея</string>
+</resources>

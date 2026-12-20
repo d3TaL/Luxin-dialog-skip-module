@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Overlay -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <queries>
+        <package android:name="io.github.d3tal.luxin" />
+        <package android:name="com.miHoYo.GenshinImpact" />
+        <package android:name="com.miHoYo.Yuanshen" />
+        <package android:name="com.miHoYo.GenshinImpact.bilibili" />
+        <intent>
+            <action android:name="io.github.d3tal.luxin.module.ACTION_MODULE" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.LuxinDialogSkip">
+
+        <!-- Settings / launcher + Luxin module entry -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:theme="@style/Theme.LuxinDialogSkip">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Generic module discovery (preferred) -->
+            <intent-filter>
+                <action android:name="io.github.d3tal.luxin.module.ACTION_MODULE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+
+            <!-- Toggle action (can be started without UI) -->
+            <intent-filter>
+                <action android:name="io.github.d3tal.luxin.module.ACTION_TOGGLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+
+            <!-- Status query -->
+            <intent-filter>
+                <action android:name="io.github.d3tal.luxin.module.ACTION_GET_STATUS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+
+            <!-- Module identity — Luxin reads these, no hardcoding needed -->
+            <meta-data
+                android:name="luxin.module.id"
+                android:value="dialog_skip" />
+            <meta-data
+                android:name="luxin.module.protocol_version"
+                android:value="1" />
+            <meta-data
+                android:name="luxin.module.title"
+                android:value="@string/module_title" />
+            <meta-data
+                android:name="luxin.module.short_title"
+                android:value="@string/module_short_title" />
+            <meta-data
+                android:name="luxin.module.description"
+                android:value="@string/module_description" />
+            <meta-data
+                android:name="luxin.module.type"
+                android:value="toggle" />
+            <meta-data
+                android:name="luxin.module.supports_status"
+                android:value="true" />
+            <meta-data
+                android:name="luxin.module.supports_overlay"
+                android:value="true" />
+        </activity>
+
+        <!-- Accessibility engine -->
+        <service
+            android:name=".service.DialogSkipAccessibilityService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- Floating overlay button + foreground notification -->
+        <service
+            android:name=".overlay.OverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="dialog_skip_overlay" />
+        </service>
+
+        <!-- Optional: restore overlay after reboot if user enabled it -->
+        <receiver
+            android:name=".overlay.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+    </application>
+</manifest>
