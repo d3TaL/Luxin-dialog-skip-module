@@ -228,6 +228,26 @@ class DialogSkipEngineTest {
     }
 
     @Test
+    fun hudDetectorMatchesCutsceneChoiceScreenWhenOnlyEyeIsBrightAndNeighborsAreDimmed() {
+        val fullW = 1560
+        val fullH = 720
+        val roiW = 680
+        val roiH = 110
+        // Vivid blue sky background (like Screenshot_20261220_183014)
+        val blueBg = 0xFF1A6BE0.toInt()
+        val pixels = IntArray(roiW * roiH) { blueBg }
+
+        // Only Eye (363,39) is bright white; Log (301,39) and Speaker (425,39) are dimmed blue-tinted translucent circles
+        drawCircleButton(pixels, roiW, roiH, cx = 363, cy = 39, r = 15, playTriangle = false)
+        drawDimmedCircleButton(pixels, roiW, roiH, cx = 301, cy = 39, r = 15)
+        drawDimmedCircleButton(pixels, roiW, roiH, cx = 425, cy = 39, r = 15)
+
+        val res = DialogueHudDetector.detectFromRoi(pixels, 0, 0, roiW, roiH, fullW, fullH, startMode = true)
+        assertTrue("Expected dimmed-HUD cutscene match: ${res.shortSummary()}", res.dialogueDetected)
+        assertEquals(3, res.companionChainLength)
+    }
+
+    @Test
     fun hudDetectorKeepsActiveOnTwoCompanionButtonsButDoesNotFalseStart() {
         val fullW = 1560
         val fullH = 720
@@ -262,6 +282,30 @@ class DialogSkipEngineTest {
                 val x = cx + dx
                 if (x in 0 until roiW) {
                     pixels[y * roiW + x] = color
+                }
+            }
+        }
+    }
+
+    private fun drawDimmedCircleButton(
+        pixels: IntArray,
+        roiW: Int,
+        roiH: Int,
+        cx: Int,
+        cy: Int,
+        r: Int,
+    ) {
+        val dimmedRing = 0xFF3E8BF5.toInt() // ~+34 luminance lift over blueBg (0x1A6BE0), NOT neutral white!
+        val dimmedGlyph = 0xFF205CC2.toInt()
+        for (dy in -r..r) {
+            val y = cy + dy
+            if (y !in 0 until roiH) continue
+            for (dx in -r..r) {
+                val x = cx + dx
+                if (x !in 0 until roiW) continue
+                if (hypot(dx.toDouble(), dy.toDouble()) <= r) {
+                    val isGlyph = dx in -6..6 && (abs(dy) <= 1 || abs(dy) in 4..5)
+                    pixels[y * roiW + x] = if (isGlyph) dimmedGlyph else dimmedRing
                 }
             }
         }

@@ -159,39 +159,47 @@ object DialogueHudDetector {
 
         val hudMatched = hud.matched
         val diaMatched = diamond != null
-        val dialogueDetected = hudMatched || diaMatched
-        val matchSource = when {
-            hudMatched && diaMatched -> MatchSource.HUD_AND_DIAMOND
-            hudMatched -> MatchSource.TOP_LEFT_HUD
+
+        // 3) Analyze bottom bar & right-side choice pills when HUD matched OR partial HUD icon found
+        var choices: List<ChoicePill> = emptyList()
+        var goldBarY: Float? = null
+        var autoTarget: AutoTapTarget? = null
+
+        val shouldScanLayout = hudMatched || hud.icons.isNotEmpty()
+        if (shouldScanLayout) {
+            val layoutRoi = extractRoi(bitmap, 0.24f, 0.22f, 0.90f, 0.86f)
+            val layout = analyzeDialogueLayoutFromRoi(
+                pixels = layoutRoi.pixels,
+                roiX = layoutRoi.x,
+                roiY = layoutRoi.y,
+                roiW = layoutRoi.w,
+                roiH = layoutRoi.h,
+                fullW = fullW,
+                fullH = fullH,
+            )
+            choices = layout.choices
+            goldBarY = layout.goldBarYPercent
+        }
+
+        // Secondary dialogue match: >=1 top-left HUD circle + visible right-side choice pill(s) or gold bar
+        val partialHudPlusLayout = !hudMatched && hud.icons.isNotEmpty() &&
+            (choices.isNotEmpty() || goldBarY != null)
+
+        val effectiveHudMatched = hudMatched || partialHudPlusLayout
+        val finalDialogueDetected = effectiveHudMatched || diaMatched
+        val finalMatchSource = when {
+            effectiveHudMatched && diaMatched -> MatchSource.HUD_AND_DIAMOND
+            effectiveHudMatched -> MatchSource.TOP_LEFT_HUD
             diamond?.color == DiamondColor.YELLOW -> MatchSource.BOTTOM_DIAMOND_YELLOW
             diamond?.color == DiamondColor.CYAN -> MatchSource.BOTTOM_DIAMOND_CYAN
             else -> MatchSource.NONE
         }
 
-        // 3) Only analyze bottom bar & right-side choice pills when a dialogue/cutscene is detected
-        var choices: List<ChoicePill> = emptyList()
-        var goldBarY: Float? = null
-        var autoTarget: AutoTapTarget? = null
-
-        if (dialogueDetected) {
-            if (hudMatched) {
-                val layoutRoi = extractRoi(bitmap, 0.24f, 0.22f, 0.90f, 0.86f)
-                val layout = analyzeDialogueLayoutFromRoi(
-                    pixels = layoutRoi.pixels,
-                    roiX = layoutRoi.x,
-                    roiY = layoutRoi.y,
-                    roiW = layoutRoi.w,
-                    roiH = layoutRoi.h,
-                    fullW = fullW,
-                    fullH = fullH,
-                )
-                choices = layout.choices
-                goldBarY = layout.goldBarYPercent
-            }
+        if (finalDialogueDetected) {
             autoTarget = computeAutoTapTarget(
                 fullW = fullW,
                 fullH = fullH,
-                hudMatched = hudMatched,
+                hudMatched = effectiveHudMatched,
                 diamond = diamond,
                 choices = choices,
                 goldBarYPercent = goldBarY,
@@ -200,8 +208,9 @@ object DialogueHudDetector {
         }
 
         val note = when {
-            hudMatched && choices.isNotEmpty() -> "hud+choices_${choices.size}"
-            hudMatched && diamond != null -> "hud+diamond_${diamond.color.name.lowercase()}"
+            effectiveHudMatched && choices.isNotEmpty() -> "hud+choices_${choices.size}"
+            effectiveHudMatched && diamond != null -> "hud+diamond_${diamond.color.name.lowercase()}"
+            partialHudPlusLayout -> "hud_partial+bar"
             hudMatched -> hud.note
             diamond != null -> "cutscene_diamond_${diamond.color.name.lowercase()}"
             else -> hud.note
@@ -209,8 +218,8 @@ object DialogueHudDetector {
 
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000f
         return DetectionResult(
-            dialogueDetected = dialogueDetected,
-            matchSource = matchSource,
+            dialogueDetected = finalDialogueDetected,
+            matchSource = finalMatchSource,
             playWithCompanion = hud.playWithCompanion,
             companionChainLength = hud.maxCompanionChain,
             totalIconsFound = hud.icons.size,
@@ -486,6 +495,7 @@ object DialogueHudDetector {
 
         var playWithCompanion = false
         var maxCompanionChain = 0
+        val pitchPx = (fullH * 0.086f).roundToInt()
 
         for (c in kept) {
             if (c.isPlayShape) {
@@ -508,6 +518,26 @@ object DialogueHudDetector {
                 chain++
                 cur = next
             }
+
+            // Story cutscenes with choices can dim Play, Log, AND Speaker, leaving only 1 bright button (Eye).
+            // Probe exact relative Genshin pitch neighbors (±1, ±2 * 0.086 H) for dimmed translucent circles!
+            if (chain < 3) {
+                var dimChain = 1
+                if (hasBrightOrDimmedCircle(kept, pixels, roiX, roiY, roiW, roiH, c.cx - pitchPx, c.cy, r)) {
+                    dimChain++
+                    if (hasBrightOrDimmedCircle(kept, pixels, roiX, roiY, roiW, roiH, c.cx - 2 * pitchPx, c.cy, r)) {
+                        dimChain++
+                    }
+                }
+                if (hasBrightOrDimmedCircle(kept, pixels, roiX, roiY, roiW, roiH, c.cx + pitchPx, c.cy, r)) {
+                    dimChain++
+                    if (hasBrightOrDimmedCircle(kept, pixels, roiX, roiY, roiW, roiH, c.cx + 2 * pitchPx, c.cy, r)) {
+                        dimChain++
+                    }
+                }
+                if (dimChain > chain) chain = dimChain
+            }
+
             if (chain > maxCompanionChain) maxCompanionChain = chain
         }
 
@@ -526,6 +556,98 @@ object DialogueHudDetector {
         }
 
         return HudAnalysis(matched, playWithCompanion, maxCompanionChain, kept, note)
+    }
+
+    private fun hasBrightOrDimmedCircle(
+        brightIcons: List<DetectedIcon>,
+        pixels: IntArray,
+        roiX: Int,
+        roiY: Int,
+        roiW: Int,
+        roiH: Int,
+        cx: Int,
+        cy: Int,
+        r: Int,
+    ): Boolean {
+        if (brightIcons.any { hypot((it.cx - cx).toDouble(), (it.cy - cy).toDouble()) < r * 1.4 }) {
+            return true
+        }
+        return isDimmedHudCircle(pixels, roiX, roiY, roiW, roiH, cx, cy, r)
+    }
+
+    /**
+     * Detects a translucent/dimmed Genshin top-left HUD button (e.g. Play, Log, Speaker during
+     * cutscene choices) by checking circular ring luminance lift (+18 over surrounding background)
+     * across >=3 cardinal quadrants plus a darker interior glyph.
+     */
+    private fun isDimmedHudCircle(
+        pixels: IntArray,
+        roiX: Int,
+        roiY: Int,
+        roiW: Int,
+        roiH: Int,
+        cx: Int,
+        cy: Int,
+        r: Int,
+    ): Boolean {
+        val outerR = (r * 1.40f).roundToInt()
+        if (cx - outerR < roiX || cx + outerR >= roiX + roiW || cy - outerR < roiY || cy + outerR >= roiY + roiH) {
+            return false
+        }
+        fun pixelAt(gx: Int, gy: Int): Int = pixels[(gy - roiY) * roiW + (gx - roiX)]
+
+        val p = (r * 0.78f).roundToInt()
+        val o = (r * 1.28f).roundToInt()
+        var quadLift = 0
+        if (lum(pixelAt(cx - p, cy)) - lum(pixelAt(cx - o, cy)) >= 12) quadLift++
+        if (lum(pixelAt(cx + p, cy)) - lum(pixelAt(cx + o, cy)) >= 12) quadLift++
+        if (lum(pixelAt(cx, cy - p)) - lum(pixelAt(cx, cy - o)) >= 12) quadLift++
+        if (lum(pixelAt(cx, cy + p)) - lum(pixelAt(cx, cy + o)) >= 12) quadLift++
+        if (quadLift < 3) return false
+
+        val step = max(1, r / 6)
+        var ringSum = 0L
+        var ringN = 0
+        var outSum = 0L
+        var outN = 0
+        var dy = -outerR
+        while (dy <= outerR) {
+            var dx = -outerR
+            while (dx <= outerR) {
+                val d = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (d > r * 0.58f && d <= r * 0.96f) {
+                    ringSum += lum(pixelAt(cx + dx, cy + dy))
+                    ringN++
+                } else if (d >= r * 1.15f && d <= r * 1.40f) {
+                    outSum += lum(pixelAt(cx + dx, cy + dy))
+                    outN++
+                }
+                dx += step
+            }
+            dy += step
+        }
+        if (ringN == 0 || outN == 0) return false
+        val ringAvg = ringSum.toFloat() / ringN
+        val outAvg = outSum.toFloat() / outN
+        if (ringAvg - outAvg < 18f) return false
+
+        val coreLim = (r * 0.55f).roundToInt()
+        var coreN = 0
+        var coreGlyph = 0
+        var cdy = -coreLim
+        while (cdy <= coreLim) {
+            var cdx = -coreLim
+            while (cdx <= coreLim) {
+                if (hypot(cdx.toDouble(), cdy.toDouble()) <= coreLim) {
+                    coreN++
+                    if (ringAvg - lum(pixelAt(cx + cdx, cy + cdy)) >= 14f) coreGlyph++
+                }
+                cdx += step
+            }
+            cdy += step
+        }
+        val glyphRatio = coreGlyph.toFloat() / max(1, coreN)
+        return glyphRatio in 0.14f..0.75f
     }
 
     // ------------------------------------------------------------------
@@ -714,19 +836,20 @@ object DialogueHudDetector {
 
         fun pixelAt(gx: Int, gy: Int): Int = pixels[(gy - roiY) * roiW + (gx - roiX)]
 
-        // 3a) Detect choice pill white speech-bubble icons on right side (X 52%..76% W, Y 24%..82% H)
+        // 3a) Detect choice pill white speech-bubble icons on right side (relative to center + H!)
         val r = max(6, (fullH * 0.016f).roundToInt())
         val step = max(2, r / 3)
         val probe = (r * 0.65f).roundToInt()
         val padY = (r * 1.15f).roundToInt()
-        val xStart = max(roiX + r + 2, (fullW * 0.52f).toInt())
-        val xEnd = min(roiX + roiW - r - 3, (fullW * 0.76f).toInt())
+        val xStart = max(roiX + r + 2, (fullW * 0.50f + fullH * 0.19f).roundToInt())
+        val xEnd = min(roiX + roiW - r - 3, (fullW * 0.50f + fullH * 0.36f).roundToInt())
         val yStart = max(roiY + padY + 2, (fullH * 0.24f).toInt())
         val yEnd = min(roiY + roiH - padY - 3, (fullH * 0.82f).toInt())
 
         val rawChoices = ArrayList<Pair<Int, Int>>(8)
-        val pillSpanX = (fullH * 0.28f).roundToInt() // relative to H, ~200px at 720p
+        val pillSpanX = (fullH * 0.28f).roundToInt()
         val pillStepX = max(3, r / 2)
+        val textStep = max(2, r / 4)
 
         var cy = yStart
         while (cy <= yEnd) {
@@ -765,7 +888,7 @@ object DialogueHudDetector {
                     val dBr = diskBr.toFloat() / max(1, diskTot)
                     val cDk = coreDk.toFloat() / max(1, coreTot)
                     if (dBr >= 0.65f && cDk in 0.08f..0.48f) {
-                        // Verify dark rounded choice pill extending rightward
+                        // Verify dark rounded choice pill + white option text extending rightward
                         var surroundTot = 0
                         var surroundDark = 0
                         val sxStart = max(roiX, cx - (r * 1.35f).roundToInt())
@@ -776,16 +899,41 @@ object DialogueHudDetector {
                             val botY = cy + padY
                             if (topY >= roiY && topY < roiY + roiH) {
                                 surroundTot++
-                                if (lum(pixelAt(sx, topY)) <= 125) surroundDark++
+                                if (lum(pixelAt(sx, topY)) <= 145) surroundDark++
                             }
                             if (botY >= roiY && botY < roiY + roiH) {
                                 surroundTot++
-                                if (lum(pixelAt(sx, botY)) <= 125) surroundDark++
+                                if (lum(pixelAt(sx, botY)) <= 145) surroundDark++
                             }
                             sx += pillStepX
                         }
                         val sDk = surroundDark.toFloat() / max(1, surroundTot)
-                        if (sDk >= 0.55f) {
+
+                        var bodyTot = 0
+                        var bodyBright = 0
+                        var bodyDark = 0
+                        val txStart = min(roiX + roiW - 1, cx + (r * 1.5f).roundToInt())
+                        val txEnd = min(roiX + roiW - 1, cx + pillSpanX)
+                        val tyHalf = (r * 0.55f).roundToInt()
+                        var tx = txStart
+                        while (tx <= txEnd) {
+                            var tdy = -tyHalf
+                            while (tdy <= tyHalf) {
+                                val yy = cy + tdy
+                                if (yy >= roiY && yy < roiY + roiH) {
+                                    val rgb = pixelAt(tx, yy)
+                                    val l = lum(rgb)
+                                    bodyTot++
+                                    if (l >= 195 && sat(rgb) <= 45) bodyBright++
+                                    else if (l <= 140) bodyDark++
+                                }
+                                tdy += textStep
+                            }
+                            tx += textStep
+                        }
+                        val brightRatio = bodyBright.toFloat() / max(1, bodyTot)
+                        val darkRatio = bodyDark.toFloat() / max(1, bodyTot)
+                        if (sDk >= 0.55f && brightRatio >= 0.03f && darkRatio >= 0.20f) {
                             rawChoices.add(cx to cy)
                         }
                     }
@@ -838,7 +986,7 @@ object DialogueHudDetector {
             }
         }
         val goldCoverage = bestGoldCnt.toFloat() / totalSamplesPerRow
-        val goldBarYPercent = if (bestGoldY >= 0 && goldCoverage >= 0.34f) {
+        val goldBarYPercent = if (bestGoldY >= 0 && goldCoverage >= 0.25f) {
             bestGoldY.toFloat() / fullH
         } else {
             null
