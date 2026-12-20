@@ -1,326 +1,567 @@
 package io.github.d3tal.luxin.dialogskip.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
-import android.util.Log
+import android.os.Build
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import io.github.d3tal.luxin.dialogskip.MainActivity
+import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
+import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
+import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Core click engine for Genshin dialogue skip.
+ * Timer-driven autoclicker AccessibilityService for Genshin Impact dialogue skip.
  *
- * UI patterns (from real screenshots):
- *  - Continue: yellow diamond near **bottom center**. Dialogue block height varies.
- *  - Choices: rounded pills on the **right** side, Y depends on block height + count.
- *  - Top-left "Авто" marks dialogue mode.
- *
- * Strategy:
- *  1. Walk a11y tree for choice buttons (text). If found → handle by [choiceMode].
- *  2. Else click **continue zone**: several points along bottom-center strip
- *     (diamond moves vertically with text block, so we probe 3 Y levels).
+ * Unlike event-only accessibility services (which receive zero events from Unity's SurfaceView),
+ * this service runs a dedicated coroutine ticker at the configured interval (default 100 ms)
+ * whenever enabled, using real physical screen dimensions in the current display orientation.
  */
 class DialogSkipAccessibilityService : AccessibilityService() {
 
     companion object {
-        private const val TAG = "DialogSkipA11y"
+        private const val TAG = "A11Y"
+        private const val PENDING_WATCHDOG_MS = 600L
 
         @Volatile
         var instance: DialogSkipAccessibilityService? = null
             private set
 
-        val lastClickAtMs = AtomicLong(0)
+        @Volatile
+        var lastForegroundPackage: String? = null
+            private set
+
+        val lastClickAtMs = AtomicLong(0L)
         val enabled = AtomicBoolean(false)
+
+        private val _connected = MutableStateFlow(false)
+        val connected: StateFlow<Boolean> = _connected.asStateFlow()
+
+        private val _loopRunning = MutableStateFlow(false)
+        val loopRunning: StateFlow<Boolean> = _loopRunning.asStateFlow()
+
+        private val _pauseReason = MutableStateFlow<String?>(null)
+        val pauseReason: StateFlow<String?> = _pauseReason.asStateFlow()
+
+        val GENSHIN_PACKAGES = setOf(
+            "com.miHoYo.GenshinImpact",
+            "com.miHoYo.Yuanshen",
+            "com.miHoYo.GenshinImpact.bilibili",
+            "com.HoYoverse.GenshinImpact",
+            "com.miHoYo.cloudgames.ys",
+            "com.hoyoverse.cloudgames.GenshinImpact",
+        )
+
+        fun isConnected(): Boolean = instance != null
 
         /** Texts that look like player choice / leave options (RU + EN). */
         private val CHOICE_HINTS = listOf(
             "мне нужно идти", "у меня сейчас нет времени", "нет времени",
             "до свидания", "пока", "оставить", "отказаться",
             "i need to go", "i must go", "no time", "goodbye", "leave",
-            "насчёт", "что ты", "я тоже", "ого,", // partial dialogue choices
+            "насчёт", "что ты", "я тоже", "ого,",
         )
 
-        /** Explicit continue / confirm labels (rare in Genshin; mostly diamond). */
+        /** Explicit continue / confirm labels. */
         private val CONTINUE_LABELS = listOf(
-            "продолжить", "пропустить", "далее", "continue", "skip", "next", "авто",
+            "продолжить", "пропустить", "далее", "continue", "skip", "next",
         )
+
+        /**
+         * Computes effective Y percent for a probe step.
+         * At default (72%, 64%), alternating +2% (66%) and -2% (62%) hits the bottom choice pill
+         * for both 1-line (~63..69%) and 4-line (~57..63%) Genshin dialogues without hitting choice #2.
+         */
+        internal fun resolveProbeY(baseY: Float, useMultiPointProbe: Boolean, probeIndex: Int): Float {
+            val clampedBase = baseY.coerceIn(ModulePrefs.MIN_COORD_PERCENT, ModulePrefs.MAX_COORD_PERCENT)
+            if (!useMultiPointProbe) return clampedBase
+            val offsets = floatArrayOf(0.02f, -0.02f)
+            val delta = offsets[Math.floorMod(probeIndex, offsets.size)]
+            return (clampedBase + delta).coerceIn(ModulePrefs.MIN_COORD_PERCENT, ModulePrefs.MAX_COORD_PERCENT)
+        }
+
+        /**
+         * Computes safe gesture stroke duration that always finishes well before the next tick.
+         */
+        internal fun resolveStrokeDurationMs(requestedStrokeMs: Int, intervalMs: Int): Long {
+            val safeInterval = intervalMs.coerceIn(ModulePrefs.MIN_CLICK_DELAY_MS, ModulePrefs.MAX_CLICK_DELAY_MS)
+            val maxStroke = (safeInterval - 15).coerceAtLeast(ModulePrefs.MIN_GESTURE_DURATION_MS)
+            return requestedStrokeMs
+                .coerceIn(ModulePrefs.MIN_GESTURE_DURATION_MS, ModulePrefs.MAX_GESTURE_DURATION_MS)
+                .coerceAtMost(maxStroke)
+                .toLong()
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var prefs: ModulePrefs
-    private var settings: ModulePrefs.Settings = ModulePrefs.Settings(
-        enabled = false,
-        showOverlay = true,
-        useTextDetect = true,
-        useCoordFallback = true,
-        clickDelayMs = 450,
-        coordXPercent = 0.50f,   // center — under the diamond
-        coordYPercent = 0.91f,
-        choiceMode = ModulePrefs.ChoiceMode.PICK_LAST,
-        restoreOnBoot = false,
-    )
 
-    private var lastAttemptAt = 0L
+    @Volatile
+    private var settings: ModulePrefs.Settings = ModulePrefs.defaultSettings()
+
+    private var clickLoopJob: Job? = null
     private val pendingClick = AtomicBoolean(false)
+    private var pendingSinceMs = 0L
+    private var probeIndex = 0
+    private var sessionCompletedCount = 0L
+    private var lastLoggedRotation = -1
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        _connected.value = true
         prefs = ModulePrefs(applicationContext)
+
+        val caps = serviceInfo?.capabilities ?: 0
+        val canGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        val screen = ScreenMetricsHelper.getScreenMetrics(this)
+        lastLoggedRotation = screen.rotation
+        DiagnosticLogStore.log(
+            TAG,
+            "onServiceConnected SDK=${Build.VERSION.SDK_INT} canPerformGestures=$canGestures " +
+                "(caps=0x${caps.toString(16)}) screen=${screen.summary()}",
+        )
+        if (!canGestures) {
+            DiagnosticLogStore.error(
+                TAG,
+                "CAPABILITY_CAN_PERFORM_GESTURES is FALSE — clicks will fail! Re-enable AccessibilityService.",
+            )
+        }
+
         scope.launch {
             prefs.settingsFlow.collectLatest { s ->
+                val prev = settings
                 settings = s
                 enabled.set(s.enabled)
-                Log.d(TAG, "settings: enabled=${s.enabled} delay=${s.clickDelayMs} choice=${s.choiceMode}")
+                if (prev != s) {
+                    DiagnosticLogStore.log(
+                        "PREFS",
+                        "enabled=${s.enabled} interval=${s.clickDelayMs}ms stroke=${s.gestureDurationMs}ms " +
+                            "pos=(${(s.coordXPercent * 100).toInt()}%,${(s.coordYPercent * 100).toInt()}%) " +
+                            "probe=${s.useMultiPointProbe} text=${s.useTextDetect} genshinOnly=${s.onlyInGenshin}",
+                    )
+                }
+                if (s.enabled) {
+                    startClickLoopIfNeeded()
+                } else {
+                    stopClickLoop("settings.enabled=false")
+                }
             }
         }
-        Log.i(TAG, "AccessibilityService connected")
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        DiagnosticLogStore.warn(TAG, "onUnbind called — service disconnecting")
+        stopClickLoop("onUnbind")
+        _connected.value = false
+        instance = null
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        DiagnosticLogStore.warn(TAG, "onDestroy called")
+        stopClickLoop("onDestroy")
+        _connected.value = false
+        _pauseReason.value = null
         instance = null
+        scope.cancel()
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || !enabled.get()) return
-        if (!settings.useTextDetect && !settings.useCoordFallback) return
-
-        val now = System.currentTimeMillis()
-        if (now - lastAttemptAt < settings.clickDelayMs) return
-        if (pendingClick.get()) return
-
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> Unit
-            else -> return
-        }
-
-        val root = rootInActiveWindow ?: return
-        try {
-            // 1) Choices on the right (text nodes)
-            if (settings.useTextDetect) {
-                val choices = findChoiceNodes(root)
-                if (choices.isNotEmpty()) {
-                    when (settings.choiceMode) {
-                        ModulePrefs.ChoiceMode.IGNORE -> {
-                            // only advance plain dialogues; do nothing while choices visible
-                            return
-                        }
-                        ModulePrefs.ChoiceMode.PICK_LAST -> {
-                            lastAttemptAt = now
-                            clickNode(choices.last())
-                            return
-                        }
-                        ModulePrefs.ChoiceMode.PICK_FIRST -> {
-                            lastAttemptAt = now
-                            clickNode(choices.first())
-                            return
-                        }
-                    }
-                }
-
-                // Explicit "continue"-like label
-                findLabeledContinue(root)?.let {
-                    lastAttemptAt = now
-                    clickNode(it)
-                    return
-                }
-            }
-
-            // 2) Plain dialogue → continue zone (bottom-center strip)
-            if (settings.useCoordFallback && looksLikeDialogue(root)) {
-                lastAttemptAt = now
-                clickContinueZone()
-            }
-        } finally {
-            root.recycle()
-        }
-    }
-
     override fun onInterrupt() {
-        Log.w(TAG, "onInterrupt")
+        DiagnosticLogStore.warn(TAG, "onInterrupt")
     }
 
-    // ------------------------------------------------------------------
-    // Tree helpers
-    // ------------------------------------------------------------------
-
-    private fun looksLikeDialogue(root: AccessibilityNodeInfo): Boolean {
-        // Cheap heuristic: "Авто" in top bar, or any gold-name style text near bottom
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        var nodes = 0
-        while (queue.isNotEmpty() && nodes < 80) {
-            val n = queue.removeFirst()
-            nodes++
-            val t = (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")
-            val low = t.lowercase()
-            if (low.contains("авто") || low.contains("auto")) return true
-            // dialogue name lines are short; choice pills are longer — weak signal
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
+            if (pkg != packageName && pkg != "com.android.systemui" && pkg != lastForegroundPackage) {
+                val screen = ScreenMetricsHelper.getScreenMetrics(this)
+                lastForegroundPackage = pkg
+                DiagnosticLogStore.log(
+                    TAG,
+                    "Foreground app: $pkg (${event.className ?: "?"}) screen=${screen.summary()}",
+                )
+            }
         }
-        // If a11y tree is almost empty (Unity), assume dialogue when fallback is on
-        return nodes < 5 || true
     }
 
-    private fun findChoiceNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
-        val found = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        val dm = resources.displayMetrics
-        val minX = dm.widthPixels * 0.55f  // choices live on the right half
+    // ------------------------------------------------------------------
+    // Timer-driven autoclick loop
+    // ------------------------------------------------------------------
 
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            val text = (node.text?.toString() ?: "").trim()
-            val desc = (node.contentDescription?.toString() ?: "").trim()
-            val combined = "$text $desc".lowercase()
+    private fun startClickLoopIfNeeded() {
+        if (!enabled.get()) return
+        if (clickLoopJob?.isActive == true) return
 
-            if (text.isNotEmpty() || desc.isNotEmpty()) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                val onRight = rect.centerX() >= minX
-                val looksChoice = CHOICE_HINTS.any { combined.contains(it) } ||
-                    (onRight && text.length in 3..80 && (node.isClickable || node.parent?.isClickable == true))
+        sessionCompletedCount = 0L
+        probeIndex = 0
+        _loopRunning.value = true
+        val initial = settings
+        val screen = ScreenMetricsHelper.getScreenMetrics(this)
+        val (tapX, tapY) = screen.toTapPoint(initial.coordXPercent, initial.coordYPercent)
+        DiagnosticLogStore.log(
+            "LOOP",
+            "Started: interval=${initial.clickDelayMs}ms stroke=${initial.gestureDurationMs}ms " +
+                "target=(${tapX.toInt()},${tapY.toInt()}) screen=${screen.summary()}",
+        )
 
-                if (looksChoice && !rect.isEmpty && onRight) {
-                    val clickable = if (node.isClickable) node else {
-                        var p = node.parent
-                        var target: AccessibilityNodeInfo? = null
-                        while (p != null) {
-                            if (p.isClickable) {
-                                target = p
-                                break
-                            }
-                            val next = p.parent
-                            p.recycle()
-                            p = next
+        clickLoopJob = scope.launch {
+            var lastPause: String? = null
+            try {
+                while (isActive && enabled.get()) {
+                    val current = settings
+                    val intervalMs = current.clickDelayMs
+                        .coerceIn(ModulePrefs.MIN_CLICK_DELAY_MS, ModulePrefs.MAX_CLICK_DELAY_MS)
+                        .toLong()
+
+                    val reason = computePauseReason(current)
+                    if (reason != null) {
+                        if (reason != lastPause) {
+                            DiagnosticLogStore.log("LOOP", "Paused: $reason")
+                            lastPause = reason
+                            _pauseReason.value = reason
                         }
-                        target
+                        delay(120L)
+                        continue
                     }
-                    if (clickable != null) {
-                        val r = Rect()
-                        clickable.getBoundsInScreen(r)
-                        found.add(clickable to r)
+                    if (lastPause != null) {
+                        DiagnosticLogStore.log("LOOP", "Resumed (was paused: $lastPause)")
+                        lastPause = null
+                        _pauseReason.value = null
                     }
-                }
-            }
-            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
-        }
 
-        // top → bottom order
-        return found.sortedBy { it.second.top }.map { it.first }
+                    val tickStart = SystemClock.elapsedRealtime()
+                    performAutoTick(current)
+                    val elapsed = SystemClock.elapsedRealtime() - tickStart
+                    val waitMs = (intervalMs - elapsed).coerceAtLeast(10L)
+                    delay(waitMs)
+                }
+            } finally {
+                _loopRunning.value = false
+                _pauseReason.value = null
+                DiagnosticLogStore.log("LOOP", "Stopped (session completed=$sessionCompletedCount)")
+            }
+        }
     }
 
-    private fun findLabeledContinue(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            val t = ((node.text?.toString() ?: "") + " " + (node.contentDescription?.toString() ?: "")).lowercase()
-            if (CONTINUE_LABELS.any { t.contains(it) } && t.length < 40) {
-                if (node.isClickable) return node
-                var p = node.parent
-                while (p != null) {
-                    if (p.isClickable) return p
-                    val next = p.parent
-                    p.recycle()
-                    p = next
-                }
-            }
-            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+    private fun stopClickLoop(reason: String) {
+        val job = clickLoopJob
+        clickLoopJob = null
+        if (job != null) {
+            DiagnosticLogStore.log("LOOP", "Stopping loop: $reason")
+            job.cancel()
+        }
+        _loopRunning.value = false
+        _pauseReason.value = null
+    }
+
+    private fun computePauseReason(current: ModulePrefs.Settings): String? {
+        if (OverlayService.isSettingsPanelOpen.get()) return "overlay_settings_open"
+        if (OverlayService.isTargetEditMode.get()) return "target_edit_mode"
+        if (MainActivity.isForeground.get()) return "main_activity_foreground"
+        if (!current.useCoordFallback && !current.useTextDetect) return "no_click_mode_enabled"
+        if (current.onlyInGenshin && !isGenshinForeground()) {
+            return "waiting_for_genshin(fg=${resolveForegroundPackage() ?: "unknown"})"
         }
         return null
     }
 
-    // ------------------------------------------------------------------
-    // Continue zone — adaptive Y because dialogue block height changes
-    // ------------------------------------------------------------------
+    private fun resolveForegroundPackage(): String? {
+        val rootPkg = runCatching {
+            val root = rootInActiveWindow ?: return@runCatching null
+            try {
+                root.packageName?.toString()
+            } finally {
+                root.recycle()
+            }
+        }.getOrNull()
+        if (!rootPkg.isNullOrBlank() && rootPkg != packageName && rootPkg != "com.android.systemui") {
+            lastForegroundPackage = rootPkg
+        }
+        return lastForegroundPackage
+    }
+
+    private fun isGenshinForeground(): Boolean {
+        val pkg = resolveForegroundPackage() ?: return false
+        return pkg in GENSHIN_PACKAGES || pkg.contains("genshin", ignoreCase = true) || pkg.contains("yuanshen", ignoreCase = true)
+    }
+
+    private fun performAutoTick(current: ModulePrefs.Settings) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (pendingClick.get()) {
+            val stuckMs = nowElapsed - pendingSinceMs
+            if (stuckMs > PENDING_WATCHDOG_MS) {
+                DiagnosticLogStore.warn("CLICK", "Watchdog reset stuck pendingClick after ${stuckMs}ms")
+                pendingClick.set(false)
+            } else {
+                DiagnosticLogStore.recordSkipped()
+                return
+            }
+        }
+
+        // Optional accessibility text detection (off by default because Genshin is Unity SurfaceView)
+        if (current.useTextDetect) {
+            if (tryClickAccessibilityTextNode(current)) {
+                return
+            }
+        }
+
+        if (!current.useCoordFallback) return
+
+        val screen = ScreenMetricsHelper.getScreenMetrics(this)
+        if (screen.rotation != lastLoggedRotation) {
+            lastLoggedRotation = screen.rotation
+            DiagnosticLogStore.log("SCREEN", "Orientation changed -> ${screen.summary()}")
+        }
+
+        val effectiveY = resolveProbeY(current.coordYPercent, current.useMultiPointProbe, probeIndex++)
+        val (x, y) = screen.toTapPoint(current.coordXPercent, effectiveY)
+        val strokeMs = resolveStrokeDurationMs(current.gestureDurationMs, current.clickDelayMs)
+        dispatchTapGesture(
+            x = x,
+            y = y,
+            strokeMs = strokeMs,
+            screenSummary = screen.summary(),
+            reason = "auto",
+            onResult = null,
+        )
+    }
 
     /**
-     * Yellow diamond sits under the text block near bottom-center.
-     * Text block height varies → diamond Y shifts.
-     * We fire one click at the configured base Y; if user needs more reliability
-     * they can lower delay so the next event retries a nearby point.
-     *
-     * Probe order: preferred Y, then slightly higher, then slightly lower.
+     * Fires a single immediate gesture tap for diagnostics/testing.
+     * If [explicitX] and [explicitY] are provided, taps there; otherwise taps configured coordinates.
      */
-    private fun clickContinueZone() {
-        val dm = resources.displayMetrics
-        val x = dm.widthPixels * settings.coordXPercent.coerceIn(0.35f, 0.65f)
-        val baseY = settings.coordYPercent.coerceIn(0.75f, 0.96f)
-        // three candidates: base, up ~4%, down ~3% of screen
-        val ys = listOf(
-            baseY,
-            (baseY - 0.04f).coerceAtLeast(0.72f),
-            (baseY + 0.03f).coerceAtMost(0.97f),
-        )
-        // rotate probe by last click so we don't always hit the same pixel
-        val idx = ((lastClickAtMs.get() / 100) % ys.size).toInt()
-        val y = dm.heightPixels * ys[idx]
-        performGestureClick(x, y) {
+    fun forceTestClick(
+        explicitX: Float? = null,
+        explicitY: Float? = null,
+        onResult: ((ok: Boolean, message: String) -> Unit)? = null,
+    ) {
+        scope.launch {
+            val screen = ScreenMetricsHelper.getScreenMetrics(this@DialogSkipAccessibilityService)
+            val current = settings
+            val (x, y) = if (explicitX != null && explicitY != null) {
+                explicitX.coerceIn(1f, (screen.width - 1).coerceAtLeast(1).toFloat()) to
+                    explicitY.coerceIn(1f, (screen.height - 1).coerceAtLeast(1).toFloat())
+            } else {
+                screen.toTapPoint(current.coordXPercent, current.coordYPercent)
+            }
+            val strokeMs = resolveStrokeDurationMs(current.gestureDurationMs, current.clickDelayMs)
+            DiagnosticLogStore.log(
+                "TEST",
+                "Test tap requested at (${x.toInt()},${y.toInt()}) stroke=${strokeMs}ms screen=${screen.summary()}",
+            )
+            // Clear stale pending flag before manual test click
             pendingClick.set(false)
-            lastClickAtMs.set(System.currentTimeMillis())
-            Log.d(TAG, "continue-zone click ($x, $y) probe=$idx")
+            dispatchTapGesture(
+                x = x,
+                y = y,
+                strokeMs = strokeMs,
+                screenSummary = screen.summary(),
+                reason = "test",
+                onResult = onResult,
+            )
         }
     }
 
     // ------------------------------------------------------------------
-    // Clicks
+    // Gesture dispatch
     // ------------------------------------------------------------------
 
-    private fun clickNode(node: AccessibilityNodeInfo) {
-        if (pendingClick.getAndSet(true)) return
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (rect.isEmpty) {
-            val ok = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            pendingClick.set(false)
-            if (ok) {
-                lastClickAtMs.set(System.currentTimeMillis())
-                Log.d(TAG, "ACTION_CLICK text=${node.text}")
-            }
+    private fun dispatchTapGesture(
+        x: Float,
+        y: Float,
+        strokeMs: Long,
+        screenSummary: String,
+        reason: String,
+        onResult: ((ok: Boolean, message: String) -> Unit)?,
+    ) {
+        if (!x.isFinite() || !y.isFinite()) {
+            val msg = "Invalid tap coordinates ($x, $y)"
+            DiagnosticLogStore.recordFailed(msg)
+            DiagnosticLogStore.error("CLICK", msg)
+            onResult?.invoke(false, msg)
             return
         }
-        performGestureClick(rect.centerX().toFloat(), rect.centerY().toFloat()) {
-            pendingClick.set(false)
-            lastClickAtMs.set(System.currentTimeMillis())
-            Log.d(TAG, "node gesture text=${node.text} at ${rect.centerX()},${rect.centerY()}")
-        }
-    }
 
-    private fun performGestureClick(x: Float, y: Float, onDone: () -> Unit) {
-        if (pendingClick.getAndSet(true) && onDone != {}) {
-            // already set by caller sometimes
+        val caps = serviceInfo?.capabilities ?: 0
+        if ((caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) == 0) {
+            val msg = "Missing CAPABILITY_CAN_PERFORM_GESTURES (caps=0x${caps.toString(16)})"
+            DiagnosticLogStore.recordFailed(msg)
+            DiagnosticLogStore.error("CLICK", msg)
+            onResult?.invoke(false, msg)
+            return
         }
+
         pendingClick.set(true)
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 45)
+        pendingSinceMs = SystemClock.elapsedRealtime()
+        val dispatchStart = pendingSinceMs
+
+        val path = Path().apply {
+            moveTo(x, y)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, strokeMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) = onDone()
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                pendingClick.set(false)
-                Log.w(TAG, "gesture cancelled")
-            }
-        }, null)
-        if (!ok) {
+
+        val accepted = try {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        pendingClick.set(false)
+                        val dur = SystemClock.elapsedRealtime() - dispatchStart
+                        val now = System.currentTimeMillis()
+                        lastClickAtMs.set(now)
+                        sessionCompletedCount++
+                        DiagnosticLogStore.recordCompleted(x, y, now)
+
+                        val shouldLog = reason != "auto" || sessionCompletedCount <= 15L || sessionCompletedCount % 25L == 0L
+                        if (shouldLog) {
+                            DiagnosticLogStore.log(
+                                "CLICK",
+                                "[$reason] #$sessionCompletedCount OK (${x.toInt()},${y.toInt()}) ${dur}ms screen=$screenSummary",
+                            )
+                        }
+                        onResult?.invoke(true, "Клик выполнен (${x.toInt()}, ${y.toInt()}) за ${dur}мс")
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        pendingClick.set(false)
+                        val dur = SystemClock.elapsedRealtime() - dispatchStart
+                        val msg = "[$reason] CANCELLED (${x.toInt()},${y.toInt()}) after ${dur}ms stroke=${strokeMs}ms"
+                        DiagnosticLogStore.recordCancelled(msg)
+                        DiagnosticLogStore.warn("CLICK", msg)
+                        onResult?.invoke(false, "Жест отменён системой (${dur}мс)")
+                    }
+                },
+                null,
+            )
+        } catch (t: Throwable) {
             pendingClick.set(false)
-            Log.w(TAG, "dispatchGesture=false")
+            val msg = "[$reason] dispatchGesture threw ${t.javaClass.simpleName}: ${t.message}"
+            DiagnosticLogStore.recordFailed(msg)
+            DiagnosticLogStore.error("CLICK", msg)
+            onResult?.invoke(false, msg)
+            return
+        }
+
+        if (accepted) {
+            DiagnosticLogStore.recordDispatched()
+        } else {
+            pendingClick.set(false)
+            val msg = "[$reason] dispatchGesture returned FALSE at (${x.toInt()},${y.toInt()}) screen=$screenSummary fg=${lastForegroundPackage ?: "?"}"
+            DiagnosticLogStore.recordFailed(msg)
+            DiagnosticLogStore.error("CLICK", msg)
+            onResult?.invoke(false, "dispatchGesture вернул false")
         }
     }
 
-    fun forceClickNow() {
-        clickContinueZone()
+    // ------------------------------------------------------------------
+    // Optional Accessibility tree search (properly recycles all nodes)
+    // ------------------------------------------------------------------
+
+    private fun tryClickAccessibilityTextNode(current: ModulePrefs.Settings): Boolean {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        val rootPkg = root.packageName?.toString()
+        if (rootPkg == packageName || rootPkg == "com.android.systemui") {
+            root.recycle()
+            return false
+        }
+
+        val allNodes = ArrayList<AccessibilityNodeInfo>(32)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        allNodes.add(root)
+
+        val screen = ScreenMetricsHelper.getScreenMetrics(this)
+        val minChoiceX = screen.width * 0.55f
+        val choices = mutableListOf<Pair<Rect, String>>()
+        var labeledContinueRect: Pair<Rect, String>? = null
+
+        try {
+            while (queue.isNotEmpty() && allNodes.size < 120) {
+                val node = queue.removeFirst()
+                val text = (node.text?.toString() ?: "").trim()
+                val desc = (node.contentDescription?.toString() ?: "").trim()
+                if (text.isNotEmpty() || desc.isNotEmpty()) {
+                    val combined = "$text $desc".lowercase()
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty) {
+                        val onRight = rect.centerX() >= minChoiceX
+                        val looksChoice = CHOICE_HINTS.any { combined.contains(it) } ||
+                            (onRight && text.length in 3..80 && node.isClickable)
+                        if (looksChoice && onRight) {
+                            choices.add(rect to (text.ifEmpty { desc }))
+                        } else if (labeledContinueRect == null && combined.length < 40 && CONTINUE_LABELS.any { combined.contains(it) }) {
+                            labeledContinueRect = rect to (text.ifEmpty { desc })
+                        }
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    val child = node.getChild(i) ?: continue
+                    allNodes.add(child)
+                    queue.add(child)
+                }
+            }
+        } finally {
+            for (n in allNodes) {
+                runCatching { n.recycle() }
+            }
+        }
+
+        val strokeMs = resolveStrokeDurationMs(current.gestureDurationMs, current.clickDelayMs)
+        if (choices.isNotEmpty()) {
+            choices.sortBy { it.first.top }
+            val picked = when (current.choiceMode) {
+                ModulePrefs.ChoiceMode.IGNORE -> return true
+                ModulePrefs.ChoiceMode.PICK_LAST -> choices.last()
+                ModulePrefs.ChoiceMode.PICK_FIRST -> choices.first()
+            }
+            dispatchTapGesture(
+                x = picked.first.centerX().toFloat(),
+                y = picked.first.centerY().toFloat(),
+                strokeMs = strokeMs,
+                screenSummary = screen.summary(),
+                reason = "a11y-choice(${picked.second.take(20)})",
+                onResult = null,
+            )
+            return true
+        }
+
+        labeledContinueRect?.let { (rect, label) ->
+            dispatchTapGesture(
+                x = rect.centerX().toFloat(),
+                y = rect.centerY().toFloat(),
+                strokeMs = strokeMs,
+                screenSummary = screen.summary(),
+                reason = "a11y-label(${label.take(20)})",
+                onResult = null,
+            )
+            return true
+        }
+
+        return false
     }
 }

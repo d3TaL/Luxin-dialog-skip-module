@@ -14,6 +14,7 @@
         <package android:name="com.miHoYo.GenshinImpact" />
         <package android:name="com.miHoYo.Yuanshen" />
         <package android:name="com.miHoYo.GenshinImpact.bilibili" />
+        <package android:name="com.HoYoverse.GenshinImpact" />
         <intent>
             <action android:name="io.github.d3tal.luxin.module.ACTION_MODULE" />
         </intent>
@@ -26,6 +27,17 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.LuxinDialogSkip">
+
+        <!-- FileProvider for exporting diagnostic logs -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- Settings / launcher + Luxin module entry -->
         <activity
@@ -54,6 +66,16 @@
             <!-- Status query -->
             <intent-filter>
                 <action android:name="io.github.d3tal.luxin.module.ACTION_GET_STATUS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+
+            <!-- Overlay control from Luxin -->
+            <intent-filter>
+                <action android:name="io.github.d3tal.luxin.module.ACTION_START_OVERLAY" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="io.github.d3tal.luxin.module.ACTION_STOP_OVERLAY" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
 
@@ -97,7 +119,7 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <!-- Floating overlay button + foreground notification -->
+        <!-- Floating overlay button + settings + foreground notification -->
         <service
             android:name=".overlay.OverlayService"
             android:exported="false"

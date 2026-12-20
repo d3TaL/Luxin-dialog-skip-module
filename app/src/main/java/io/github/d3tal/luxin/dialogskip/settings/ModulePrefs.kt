@@ -17,6 +17,37 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 class ModulePrefs(private val context: Context) {
 
+    companion object {
+        const val MIN_CLICK_DELAY_MS = 50
+        const val MAX_CLICK_DELAY_MS = 2000
+        const val DEFAULT_CLICK_DELAY_MS = 100
+
+        const val MIN_GESTURE_DURATION_MS = 10
+        const val MAX_GESTURE_DURATION_MS = 100
+        const val DEFAULT_GESTURE_DURATION_MS = 25
+
+        const val MIN_COORD_PERCENT = 0.02f
+        const val MAX_COORD_PERCENT = 0.98f
+        const val DEFAULT_COORD_X_PERCENT = 0.72f
+        const val DEFAULT_COORD_Y_PERCENT = 0.64f
+
+        fun defaultSettings(): Settings = Settings(
+            enabled = false,
+            showOverlay = true,
+            useTextDetect = false,
+            useCoordFallback = true,
+            clickDelayMs = DEFAULT_CLICK_DELAY_MS,
+            gestureDurationMs = DEFAULT_GESTURE_DURATION_MS,
+            coordXPercent = DEFAULT_COORD_X_PERCENT,
+            coordYPercent = DEFAULT_COORD_Y_PERCENT,
+            useMultiPointProbe = true,
+            showTargetMarker = true,
+            onlyInGenshin = false,
+            choiceMode = ChoiceMode.PICK_LAST,
+            restoreOnBoot = false,
+        )
+    }
+
     enum class ChoiceMode {
         /** Do not click while choice buttons are visible. */
         IGNORE,
@@ -32,8 +63,12 @@ class ModulePrefs(private val context: Context) {
         val USE_TEXT_DETECT = booleanPreferencesKey("use_text_detect")
         val USE_COORD_FALLBACK = booleanPreferencesKey("use_coord_fallback")
         val CLICK_DELAY_MS = intPreferencesKey("click_delay_ms")
+        val GESTURE_DURATION_MS = intPreferencesKey("gesture_duration_ms")
         val COORD_X_PERCENT = floatPreferencesKey("coord_x_percent")
         val COORD_Y_PERCENT = floatPreferencesKey("coord_y_percent")
+        val USE_MULTI_POINT_PROBE = booleanPreferencesKey("use_multi_point_probe")
+        val SHOW_TARGET_MARKER = booleanPreferencesKey("show_target_marker")
+        val ONLY_IN_GENSHIN = booleanPreferencesKey("only_in_genshin")
         val CHOICE_MODE = stringPreferencesKey("choice_mode")
         val RESTORE_ON_BOOT = booleanPreferencesKey("restore_on_boot")
     }
@@ -42,12 +77,19 @@ class ModulePrefs(private val context: Context) {
         Settings(
             enabled = p[Keys.ENABLED] ?: false,
             showOverlay = p[Keys.SHOW_OVERLAY] ?: true,
-            useTextDetect = p[Keys.USE_TEXT_DETECT] ?: true,
+            useTextDetect = p[Keys.USE_TEXT_DETECT] ?: false,
             useCoordFallback = p[Keys.USE_COORD_FALLBACK] ?: true,
-            clickDelayMs = p[Keys.CLICK_DELAY_MS] ?: 450,
-            // Default under the yellow diamond (bottom center), not bottom-right
-            coordXPercent = p[Keys.COORD_X_PERCENT] ?: 0.50f,
-            coordYPercent = p[Keys.COORD_Y_PERCENT] ?: 0.91f,
+            clickDelayMs = (p[Keys.CLICK_DELAY_MS] ?: DEFAULT_CLICK_DELAY_MS)
+                .coerceIn(MIN_CLICK_DELAY_MS, MAX_CLICK_DELAY_MS),
+            gestureDurationMs = (p[Keys.GESTURE_DURATION_MS] ?: DEFAULT_GESTURE_DURATION_MS)
+                .coerceIn(MIN_GESTURE_DURATION_MS, MAX_GESTURE_DURATION_MS),
+            coordXPercent = (p[Keys.COORD_X_PERCENT] ?: DEFAULT_COORD_X_PERCENT)
+                .coerceIn(MIN_COORD_PERCENT, MAX_COORD_PERCENT),
+            coordYPercent = (p[Keys.COORD_Y_PERCENT] ?: DEFAULT_COORD_Y_PERCENT)
+                .coerceIn(MIN_COORD_PERCENT, MAX_COORD_PERCENT),
+            useMultiPointProbe = p[Keys.USE_MULTI_POINT_PROBE] ?: true,
+            showTargetMarker = p[Keys.SHOW_TARGET_MARKER] ?: true,
+            onlyInGenshin = p[Keys.ONLY_IN_GENSHIN] ?: false,
             choiceMode = runCatching {
                 ChoiceMode.valueOf(p[Keys.CHOICE_MODE] ?: ChoiceMode.PICK_LAST.name)
             }.getOrDefault(ChoiceMode.PICK_LAST),
@@ -74,15 +116,46 @@ class ModulePrefs(private val context: Context) {
     }
 
     suspend fun setClickDelayMs(value: Int) {
-        context.dataStore.edit { it[Keys.CLICK_DELAY_MS] = value.coerceIn(150, 3000) }
+        context.dataStore.edit {
+            it[Keys.CLICK_DELAY_MS] = value.coerceIn(MIN_CLICK_DELAY_MS, MAX_CLICK_DELAY_MS)
+        }
+    }
+
+    suspend fun setGestureDurationMs(value: Int) {
+        context.dataStore.edit {
+            it[Keys.GESTURE_DURATION_MS] = value.coerceIn(MIN_GESTURE_DURATION_MS, MAX_GESTURE_DURATION_MS)
+        }
     }
 
     suspend fun setCoordXPercent(value: Float) {
-        context.dataStore.edit { it[Keys.COORD_X_PERCENT] = value.coerceIn(0.30f, 0.70f) }
+        context.dataStore.edit {
+            it[Keys.COORD_X_PERCENT] = value.coerceIn(MIN_COORD_PERCENT, MAX_COORD_PERCENT)
+        }
     }
 
     suspend fun setCoordYPercent(value: Float) {
-        context.dataStore.edit { it[Keys.COORD_Y_PERCENT] = value.coerceIn(0.70f, 0.98f) }
+        context.dataStore.edit {
+            it[Keys.COORD_Y_PERCENT] = value.coerceIn(MIN_COORD_PERCENT, MAX_COORD_PERCENT)
+        }
+    }
+
+    suspend fun setCoords(xPercent: Float, yPercent: Float) {
+        context.dataStore.edit {
+            it[Keys.COORD_X_PERCENT] = xPercent.coerceIn(MIN_COORD_PERCENT, MAX_COORD_PERCENT)
+            it[Keys.COORD_Y_PERCENT] = yPercent.coerceIn(MIN_COORD_PERCENT, MAX_COORD_PERCENT)
+        }
+    }
+
+    suspend fun setUseMultiPointProbe(value: Boolean) {
+        context.dataStore.edit { it[Keys.USE_MULTI_POINT_PROBE] = value }
+    }
+
+    suspend fun setShowTargetMarker(value: Boolean) {
+        context.dataStore.edit { it[Keys.SHOW_TARGET_MARKER] = value }
+    }
+
+    suspend fun setOnlyInGenshin(value: Boolean) {
+        context.dataStore.edit { it[Keys.ONLY_IN_GENSHIN] = value }
     }
 
     suspend fun setChoiceMode(value: ChoiceMode) {
@@ -99,8 +172,12 @@ class ModulePrefs(private val context: Context) {
         val useTextDetect: Boolean,
         val useCoordFallback: Boolean,
         val clickDelayMs: Int,
+        val gestureDurationMs: Int,
         val coordXPercent: Float,
         val coordYPercent: Float,
+        val useMultiPointProbe: Boolean,
+        val showTargetMarker: Boolean,
+        val onlyInGenshin: Boolean,
         val choiceMode: ChoiceMode,
         val restoreOnBoot: Boolean,
     )

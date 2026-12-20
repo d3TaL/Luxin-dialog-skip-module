@@ -21,8 +21,8 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+      - name: Test and build debug APK
+        run: ./gradlew testDebugUnitTest :app:assembleDebug --stacktrace
         env:
           LUXIN_VERSION_CODE: ${{ github.run_number }}
 
