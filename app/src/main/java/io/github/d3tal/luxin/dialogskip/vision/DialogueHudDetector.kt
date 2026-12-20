@@ -145,8 +145,8 @@ object DialogueHudDetector {
             startMode = startMode,
         )
 
-        // 2) Bottom-center yellow/cyan continue diamond ROI
-        val diaRoi = extractRoi(bitmap, 0.475f, 0.835f, 0.525f, 0.990f)
+        // 2) Bottom-center yellow/cyan continue diamond ROI (covers cutscenes, letterbox & popups)
+        val diaRoi = extractRoi(bitmap, 0.475f, 0.780f, 0.525f, 0.990f)
         val diamond = detectBottomDiamondFromRoi(
             pixels = diaRoi.pixels,
             roiX = diaRoi.x,
@@ -666,8 +666,8 @@ object DialogueHudDetector {
         if (fullW < fullH || roiW <= 0 || roiH <= 0 || pixels.size < roiW * roiH) return null
 
         val hh = fullH.toFloat() * fullH.toFloat()
-        val minRelArea = 0.000030f
-        val maxRelArea = 0.00050f
+        val minRelArea = 0.000025f
+        val maxRelArea = 0.00055f
 
         val mask = BooleanArray(roiW * roiH)
         val vis = BooleanArray(roiW * roiH)
@@ -740,14 +740,14 @@ object DialogueHudDetector {
                     val bh = maxY - minY + 1
                     val relW = bw.toFloat() / fullH
                     val relH = bh.toFloat() / fullH
-                    if (relW !in 0.008f..0.032f || relH !in 0.004f..0.022f || bw < bh * 1.15f) continue
+                    if (relW !in 0.007f..0.036f || relH !in 0.004f..0.026f || bw < bh * 1.05f) continue
 
                     val relCx = (roiX + sumX.toFloat() / count) / fullW
                     val relCy = (roiY + sumY.toFloat() / count) / fullH
                     if (abs(relCx - 0.50f) > 0.018f) continue
 
                     val fill = count.toFloat() / (bw * bh)
-                    if (fill !in 0.38f..0.85f) continue
+                    if (fill !in 0.35f..0.88f) continue
 
                     // Inverted triangle ▼ check: top half significantly denser than bottom half, symmetric left/right
                     val midY = minY + bh / 2
@@ -760,9 +760,9 @@ object DialogueHudDetector {
                         if (qy[i] < midY) topCnt++ else if (qy[i] > midY) botCnt++
                         if (qx[i] < midX) leftCnt++ else if (qx[i] > midX) rightCnt++
                     }
-                    if (topCnt < botCnt * 1.35f) continue
+                    if (topCnt < botCnt * 1.25f) continue
                     val sym = min(leftCnt, rightCnt).toFloat() / max(1, max(leftCnt, rightCnt))
-                    if (sym < 0.55f) continue
+                    if (sym < 0.50f) continue
 
                     // Hollow interior directly above the downward chevron
                     val mxi = midX.roundToInt()
@@ -778,7 +778,7 @@ object DialogueHudDetector {
                         }
                     }
                     val coreRatio = coreHit.toFloat() / max(1, coreTot)
-                    if (coreRatio > 0.12f) continue
+                    if (coreRatio > 0.16f) continue
 
                     // Clean isolated sides outside the diamond
                     var sideTot = 0
@@ -797,7 +797,7 @@ object DialogueHudDetector {
                         }
                     }
                     val sideRatio = sideHit.toFloat() / max(1, sideTot)
-                    if (sideRatio > 0.10f) continue
+                    if (sideRatio > 0.12f) continue
 
                     return DetectedDiamond(
                         color = color,
@@ -1067,14 +1067,14 @@ object DialogueHudDetector {
         val r = (rgb shr 16) and 0xFF
         val g = (rgb shr 8) and 0xFF
         val b = rgb and 0xFF
-        return r >= 195 && g >= 130 && b <= 80 && (r - b) >= 130 && (r - g) <= 95
+        return r >= 190 && g >= 125 && b <= 125 && (r - b) >= 105 && (r - g) <= 105
     }
 
     private fun isCyanChevron(rgb: Int): Boolean {
         val r = (rgb shr 16) and 0xFF
         val g = (rgb shr 8) and 0xFF
         val b = rgb and 0xFF
-        return b >= 180 && g >= 170 && r <= 120 && (b - r) >= 90 && (g - r) >= 80
+        return b >= 170 && g >= 140 && r <= 155 && (b - r) >= 75 && (g - r) >= 45
     }
 
     private fun isGoldDividerPixel(rgb: Int): Boolean {

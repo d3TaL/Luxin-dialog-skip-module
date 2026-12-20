@@ -70,7 +70,7 @@ object LogExporter {
             appendLine("A11y capability CAN_RETRIEVE_WINDOW_CONTENT: $canRetrieve")
             appendLine("A11y capability CAN_TAKE_SCREENSHOT: $canScreenshot")
             appendLine("A11y engine state: ${DialogSkipAccessibilityService.engineState.value}")
-            appendLine("A11y dialogue active: ${DialogSkipAccessibilityService.dialogueDetected.value}")
+            appendLine("A11y dialogue active: ${DialogSkipAccessibilityService.dialogueDetected.value} (source=${DialogSkipAccessibilityService.matchSource.value})")
             val autoAim = DialogSkipAccessibilityService.autoTapTarget.value
             appendLine(
                 "A11y auto-aim target: " + if (autoAim != null) {

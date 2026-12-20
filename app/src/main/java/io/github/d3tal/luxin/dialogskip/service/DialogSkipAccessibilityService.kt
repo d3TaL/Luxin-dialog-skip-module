@@ -84,6 +84,9 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         private val _dialogueDetected = MutableStateFlow(false)
         val dialogueDetected: StateFlow<Boolean> = _dialogueDetected.asStateFlow()
 
+        private val _matchSource = MutableStateFlow(DialogueHudDetector.MatchSource.NONE)
+        val matchSource: StateFlow<DialogueHudDetector.MatchSource> = _matchSource.asStateFlow()
+
         private val _autoTapTarget = MutableStateFlow<DialogueHudDetector.AutoTapTarget?>(null)
         val autoTapTarget: StateFlow<DialogueHudDetector.AutoTapTarget?> = _autoTapTarget.asStateFlow()
 
@@ -272,6 +275,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         } else {
             stopDialogueWatcher("manual_mode")
             _dialogueDetected.value = false
+            _matchSource.value = DialogueHudDetector.MatchSource.NONE
             _autoTapTarget.value = null
             _engineState.value = EngineState.MANUAL_CLICKING
             startClickLoopIfNeeded()
@@ -282,6 +286,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         stopDialogueWatcher(reason)
         stopClickLoop(reason)
         _dialogueDetected.value = false
+        _matchSource.value = DialogueHudDetector.MatchSource.NONE
         _autoTapTarget.value = null
         _engineState.value = EngineState.OFF
     }
@@ -326,6 +331,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                         if (dialogueActive) {
                             dialogueActive = false
                             _dialogueDetected.value = false
+                            _matchSource.value = DialogueHudDetector.MatchSource.NONE
                             _autoTapTarget.value = null
                             _engineState.value = EngineState.WATCHING
                             stopClickLoop("missing_screenshot_capability")
@@ -351,6 +357,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                             dialogueActive = false
                             consecutiveMisses = 0
                             _dialogueDetected.value = false
+                            _matchSource.value = DialogueHudDetector.MatchSource.NONE
                             _autoTapTarget.value = null
                             _engineState.value = EngineState.WATCHING
                             stopClickLoop("left_landscape")
@@ -375,6 +382,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                                 consecutiveMisses = 0
                                 val prevAim = _autoTapTarget.value
                                 val nextAim = res.autoTapTarget
+                                _matchSource.value = res.matchSource
                                 _autoTapTarget.value = nextAim
                                 if (nextAim != null && (
                                         prevAim == null ||
@@ -403,6 +411,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                                     dialogueActive = false
                                     consecutiveMisses = 0
                                     _dialogueDetected.value = false
+                                    _matchSource.value = DialogueHudDetector.MatchSource.NONE
                                     _autoTapTarget.value = null
                                     _engineState.value = EngineState.WATCHING
                                     DiagnosticLogStore.log(
@@ -437,6 +446,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 }
             } finally {
                 _dialogueDetected.value = false
+                _matchSource.value = DialogueHudDetector.MatchSource.NONE
                 _autoTapTarget.value = null
                 if (settings.enabled && settings.autoDetectDialogue) {
                     _engineState.value = EngineState.WATCHING
@@ -551,12 +561,19 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     }
                     DiagnosticLogStore.log("VISION", "Manual detect test: ${r.shortSummary()} [$iconsDetail]")
                     val aimPart = r.autoTapTarget?.let {
-                        " · цель ${(it.xPercent * 100).toInt()}%/${(it.yPercent * 100).toInt()}% (${it.reason})"
+                        " · цель ${(it.xPercent * 100).toInt()}%/${(it.yPercent * 100).toInt()}%"
                     }.orEmpty()
                     val msg = if (r.dialogueDetected) {
-                        "Найдено: ${r.note}$aimPart (${"%.1f".format(r.elapsedMs)}мс)"
+                        val kind = when (r.matchSource) {
+                            DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_CYAN -> "Подсказка (голубой ◆)"
+                            DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_YELLOW -> "Катсцена (жёлтый ◆)"
+                            DialogueHudDetector.MatchSource.HUD_AND_DIAMOND -> "Диалог (▶ + ромб ◆)"
+                            DialogueHudDetector.MatchSource.TOP_LEFT_HUD -> "Диалог (HUD ▶)"
+                            DialogueHudDetector.MatchSource.NONE -> r.note
+                        }
+                        "$kind$aimPart (${"%.1f".format(r.elapsedMs)}мс)"
                     } else {
-                        "Не найдено (${r.note}, иконок: ${r.totalIconsFound}, ${r.width}×${r.height})"
+                        "Не найдено (HUD: ${r.totalIconsFound}, ромб: нет, ${r.width}×${r.height})"
                     }
                     onResult(r.dialogueDetected, msg)
                 }

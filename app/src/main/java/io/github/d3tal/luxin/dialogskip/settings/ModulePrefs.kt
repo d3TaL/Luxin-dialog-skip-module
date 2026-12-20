@@ -43,7 +43,7 @@ class ModulePrefs(private val context: Context) {
             coordXPercent = DEFAULT_COORD_X_PERCENT,
             coordYPercent = DEFAULT_COORD_Y_PERCENT,
             useMultiPointProbe = true,
-            showTargetMarker = true,
+            showTargetMarker = false,
             onlyInGenshin = false,
             choiceMode = ChoiceMode.PICK_LAST,
             restoreOnBoot = false,
@@ -94,7 +94,7 @@ class ModulePrefs(private val context: Context) {
             coordYPercent = (p[Keys.COORD_Y_PERCENT] ?: DEFAULT_COORD_Y_PERCENT)
                 .coerceIn(MIN_COORD_PERCENT, MAX_COORD_PERCENT),
             useMultiPointProbe = p[Keys.USE_MULTI_POINT_PROBE] ?: true,
-            showTargetMarker = p[Keys.SHOW_TARGET_MARKER] ?: true,
+            showTargetMarker = p[Keys.SHOW_TARGET_MARKER] ?: false,
             onlyInGenshin = p[Keys.ONLY_IN_GENSHIN] ?: false,
             choiceMode = runCatching {
                 ChoiceMode.valueOf(p[Keys.CHOICE_MODE] ?: ChoiceMode.PICK_LAST.name)

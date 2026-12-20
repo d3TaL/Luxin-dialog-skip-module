@@ -42,6 +42,7 @@ import io.github.d3tal.luxin.dialogskip.R
 import io.github.d3tal.luxin.dialogskip.diagnostics.ClickStats
 import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.LogExporter
+import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetrics
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
@@ -118,6 +119,10 @@ class OverlayService : Service() {
     private val colorAmber = Color.parseColor("#FFB58A3A")
     private val colorOnGold = Color.parseColor("#FF221C12")
     private val colorGreen = Color.parseColor("#FF388E3C")
+    private val colorCyan = Color.parseColor("#FF0097A7")
+    private val colorCyanBorder = Color.parseColor("#FF4DD0E1")
+    private val colorYellowActive = Color.parseColor("#FF9E9D24")
+    private val colorYellowBorder = Color.parseColor("#FFFFD54F")
     private val colorRed = Color.parseColor("#FFC62828")
     private val colorNeutral = Color.parseColor("#FF3E3D4A")
     private val colorBorder = Color.parseColor("#66D3BC8E")
@@ -132,7 +137,9 @@ class OverlayService : Service() {
     private var a11yConnected: Boolean = false
     private var canTakeScreenshot: Boolean = false
     private var engineState: EngineState = EngineState.OFF
+    private var matchSource: DialogueHudDetector.MatchSource = DialogueHudDetector.MatchSource.NONE
     private var liveAutoTarget: DialogueHudDetector.AutoTapTarget? = null
+    private var userDraggedPill: Boolean = false
 
     // Floating control pill (or collapsed mini-dot)
     private var pillView: View? = null
@@ -174,9 +181,9 @@ class OverlayService : Service() {
         createChannel()
         startAsForeground()
         _isRunning.value = true
-        _isCollapsed.value = false
+        _isCollapsed.value = true
         _isOverlayHidden.value = false
-        DiagnosticLogStore.log(TAG, "OverlayService created")
+        DiagnosticLogStore.log(TAG, "OverlayService created (collapsed default)")
 
         scope.launch {
             prefs.settingsFlow.collectLatest { s ->
@@ -216,6 +223,15 @@ class OverlayService : Service() {
         }
 
         scope.launch {
+            DialogSkipAccessibilityService.matchSource.collectLatest { src ->
+                matchSource = src
+                updatePillUi()
+                updatePanelUi()
+                updateNotification()
+            }
+        }
+
+        scope.launch {
             DialogSkipAccessibilityService.autoTapTarget.collectLatest { target ->
                 liveAutoTarget = target
                 syncTargetMarker()
@@ -242,8 +258,10 @@ class OverlayService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_VISIBILITY -> {
-                if (_isOverlayHidden.value || _isCollapsed.value) {
-                    restoreOverlayVisible()
+                if (_isOverlayHidden.value) {
+                    restoreOverlayVisible(startCollapsed = true)
+                } else if (_isCollapsed.value) {
+                    restoreOverlayVisible(startCollapsed = false)
                 } else {
                     hideOverlayCompletely()
                 }
@@ -252,7 +270,8 @@ class OverlayService : Service() {
                 toggleAutoclickFromUi()
             }
             ACTION_SHOW, null -> {
-                restoreOverlayVisible()
+                val firstShow = pillView == null && !_isOverlayHidden.value
+                restoreOverlayVisible(startCollapsed = firstShow)
             }
         }
         return START_STICKY
@@ -280,19 +299,19 @@ class OverlayService : Service() {
     // Actions & Hide/Collapse controls
     // ------------------------------------------------------------------
 
-    private fun restoreOverlayVisible() {
+    private fun restoreOverlayVisible(startCollapsed: Boolean) {
         if (!Settings.canDrawOverlays(this)) {
             DiagnosticLogStore.warn(TAG, "SYSTEM_ALERT_WINDOW not granted; cannot show overlay")
             Toast.makeText(this, "Выдайте разрешение «Поверх других приложений»", Toast.LENGTH_SHORT).show()
             return
         }
         _isOverlayHidden.value = false
-        _isCollapsed.value = false
+        _isCollapsed.value = startCollapsed
         showPillOverlay()
         applyCollapsedState()
         syncTargetMarker()
         updateNotification()
-        DiagnosticLogStore.log(TAG, "Overlay shown (expanded)")
+        DiagnosticLogStore.log(TAG, "Overlay shown (collapsed=$startCollapsed)")
     }
 
     private fun setCollapsed(collapsed: Boolean) {
@@ -563,14 +582,15 @@ class OverlayService : Service() {
         attachPillDragOrClick(collapseBtn, onClick = { setCollapsed(true) })
         attachPillDragOrClick(collapsedDot, onClick = { setCollapsed(false) })
 
+        val (initX, initY) = computeDefaultPillPosition(screen, _isCollapsed.value)
         val lp = createOverlayLayoutParams(
             width = WindowManager.LayoutParams.WRAP_CONTENT,
             height = WindowManager.LayoutParams.WRAP_CONTENT,
             touchable = true,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (screen.width * 0.66f).toInt().coerceAtLeast(dp(12))
-            y = (screen.height * 0.04f).toInt().coerceAtLeast(dp(16))
+            x = initX
+            y = initY
         }
 
         pillView = wrapper
@@ -627,11 +647,36 @@ class OverlayService : Service() {
                 dot?.background = roundedRect(colorNeutral, dp(16).toFloat(), colorBorder, dp(1))
             }
             engineState == EngineState.AUTO_CLICKING -> {
-                toggle.text = if (count > 0) "▶ $count" else "▶ ON"
-                toggle.background = roundedRect(colorGreen, dp(14).toFloat())
-                toggle.setTextColor(Color.WHITE)
-                dot?.text = "▶"
-                dot?.background = roundedRect(colorGreen, dp(16).toFloat(), colorBorder, dp(1))
+                when (matchSource) {
+                    DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_CYAN -> {
+                        toggle.text = if (count > 0) "◆ $count" else "◆ ON"
+                        toggle.background = roundedRect(colorCyan, dp(14).toFloat(), colorCyanBorder, dp(1))
+                        toggle.setTextColor(Color.WHITE)
+                        dot?.text = "◆"
+                        dot?.background = roundedRect(colorCyan, dp(16).toFloat(), colorCyanBorder, dp(2))
+                    }
+                    DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_YELLOW -> {
+                        toggle.text = if (count > 0) "◆ $count" else "◆ ON"
+                        toggle.background = roundedRect(colorYellowActive, dp(14).toFloat(), colorYellowBorder, dp(1))
+                        toggle.setTextColor(Color.WHITE)
+                        dot?.text = "◆"
+                        dot?.background = roundedRect(colorYellowActive, dp(16).toFloat(), colorYellowBorder, dp(2))
+                    }
+                    DialogueHudDetector.MatchSource.HUD_AND_DIAMOND -> {
+                        toggle.text = if (count > 0) "▶◆ $count" else "▶◆"
+                        toggle.background = roundedRect(colorGreen, dp(14).toFloat(), colorYellowBorder, dp(1))
+                        toggle.setTextColor(Color.WHITE)
+                        dot?.text = "▶"
+                        dot?.background = roundedRect(colorGreen, dp(16).toFloat(), colorYellowBorder, dp(2))
+                    }
+                    else -> {
+                        toggle.text = if (count > 0) "▶ $count" else "▶ ON"
+                        toggle.background = roundedRect(colorGreen, dp(14).toFloat())
+                        toggle.setTextColor(Color.WHITE)
+                        dot?.text = "▶"
+                        dot?.background = roundedRect(colorGreen, dp(16).toFloat(), colorBorder, dp(1))
+                    }
+                }
             }
             engineState == EngineState.WATCHING -> {
                 toggle.text = "AUTO"
@@ -685,6 +730,7 @@ class OverlayService : Service() {
                         val dy = (event.rawY - touchY).toInt()
                         if (abs(dx) > slop || abs(dy) > slop) dragged = true
                         if (dragged) {
+                            userDraggedPill = true
                             val screen = ScreenMetricsHelper.getScreenMetrics(this@OverlayService)
                             val maxX = (screen.width - root.width.coerceAtLeast(dp(32))).coerceAtLeast(0)
                             val maxY = (screen.height - root.height.coerceAtLeast(dp(32))).coerceAtLeast(0)
@@ -1184,7 +1230,7 @@ class OverlayService : Service() {
             },
         )
         row1.addView(
-            makeActionButton("Тест ▶", colorAmber, Color.WHITE) { triggerTestDetect() }.apply {
+            makeActionButton("Тест ▶/◆", colorAmber, Color.WHITE) { triggerTestDetect() }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = dp(6)
                 }
@@ -1316,14 +1362,19 @@ class OverlayService : Service() {
         try {
             c.statusBadge.text = when {
                 !a11yConnected -> "A11Y ВЫКЛ"
+                engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_CYAN -> "ПОДСКАЗКА ◆"
+                engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_YELLOW -> "КАТСЦЕНА ◆"
+                engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.HUD_AND_DIAMOND -> "ДИАЛОГ ▶◆"
                 engineState == EngineState.AUTO_CLICKING -> "ДИАЛОГ ▶"
-                engineState == EngineState.WATCHING -> "ЖДУ ▶"
+                engineState == EngineState.WATCHING -> "ЖДУ ▶/◆"
                 engineState == EngineState.MANUAL_CLICKING -> "РУЧНОЙ ON"
                 else -> "A11Y OK"
             }
             c.statusBadge.background = roundedRect(
                 when {
                     !a11yConnected -> colorRed
+                    engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_CYAN -> colorCyan
+                    engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_YELLOW -> colorYellowActive
                     engineState == EngineState.AUTO_CLICKING || engineState == EngineState.MANUAL_CLICKING -> colorGreen
                     engineState == EngineState.WATCHING -> colorAmber
                     else -> colorNeutral
@@ -1395,14 +1446,37 @@ class OverlayService : Service() {
     // Screen rotation / geometry refresh
     // ------------------------------------------------------------------
 
+    private fun computeDefaultPillPosition(screen: ScreenMetrics, collapsed: Boolean): Pair<Int, Int> {
+        val dotSize = dp(32)
+        return if (screen.isLandscape) {
+            // Aligned right next to Genshin's 4th top-left dialogue icon (Speaker ~27.2% W + 8.8% H, cy ~5.4% H)
+            val centerX = (screen.width * 0.272f + screen.height * 0.088f).roundToInt()
+            val centerY = (screen.height * 0.054f).roundToInt()
+            val halfH = if (collapsed) dotSize / 2 else dp(19)
+            val x = (centerX - dotSize / 2).coerceIn(0, (screen.width - dotSize).coerceAtLeast(0))
+            val y = (centerY - halfH).coerceAtLeast(dp(4))
+            x to y
+        } else {
+            val x = (screen.width - dotSize - dp(12)).coerceAtLeast(0)
+            val y = (screen.height * 0.14f).roundToInt().coerceAtLeast(dp(24))
+            x to y
+        }
+    }
+
     private fun onScreenGeometryChanged() {
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
         pillView?.let { root ->
             pillParams?.let { lp ->
-                val maxX = (screen.width - root.width.coerceAtLeast(dp(36))).coerceAtLeast(0)
-                val maxY = (screen.height - root.height.coerceAtLeast(dp(36))).coerceAtLeast(0)
-                lp.x = lp.x.coerceIn(0, maxX)
-                lp.y = lp.y.coerceIn(0, maxY)
+                if (!userDraggedPill) {
+                    val (dx, dy) = computeDefaultPillPosition(screen, _isCollapsed.value)
+                    lp.x = dx
+                    lp.y = dy
+                } else {
+                    val maxX = (screen.width - root.width.coerceAtLeast(dp(36))).coerceAtLeast(0)
+                    val maxY = (screen.height - root.height.coerceAtLeast(dp(36))).coerceAtLeast(0)
+                    lp.x = lp.x.coerceIn(0, maxX)
+                    lp.y = lp.y.coerceIn(0, maxY)
+                }
                 safeUpdateViewLayout(root, lp)
             }
         }
@@ -1711,8 +1785,13 @@ class OverlayService : Service() {
 
         val statusText = when {
             !currentSettings.enabled -> getString(R.string.overlay_notification_text_off)
-            engineState == EngineState.AUTO_CLICKING -> "Диалог активен: кликаю (${currentSettings.clickDelayMs} мс · ${currentStats.completed})"
-            engineState == EngineState.WATCHING -> "Авто-ожидание диалога (иконка ▶)"
+            engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_CYAN ->
+                "Подсказка (голубой ◆): кликаю (${currentSettings.clickDelayMs} мс · ${currentStats.completed})"
+            engineState == EngineState.AUTO_CLICKING && matchSource == DialogueHudDetector.MatchSource.BOTTOM_DIAMOND_YELLOW ->
+                "Катсцена (жёлтый ◆): кликаю (${currentSettings.clickDelayMs} мс · ${currentStats.completed})"
+            engineState == EngineState.AUTO_CLICKING ->
+                "Диалог активен (▶): кликаю (${currentSettings.clickDelayMs} мс · ${currentStats.completed})"
+            engineState == EngineState.WATCHING -> "Авто-ожидание (▶ / ромб ◆)"
             else -> "${getString(R.string.overlay_notification_text_on)} (${currentSettings.clickDelayMs} мс · ${currentStats.completed})"
         }
         val visLabel = if (_isOverlayHidden.value || _isCollapsed.value) "Показать" else "Скрыть"

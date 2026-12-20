@@ -26,7 +26,7 @@ class DialogSkipEngineTest {
         assertTrue(defaults.autoDetectDialogue)
         assertTrue(defaults.autoAdaptTapPoint)
         assertTrue(defaults.useMultiPointProbe)
-        assertTrue(defaults.showTargetMarker)
+        assertFalse(defaults.showTargetMarker)
     }
 
     @Test
