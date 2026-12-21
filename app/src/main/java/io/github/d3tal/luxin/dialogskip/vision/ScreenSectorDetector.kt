@@ -3,6 +3,7 @@ package io.github.d3tal.luxin.dialogskip.vision
 import android.graphics.Bitmap
 import android.os.SystemClock
 import io.github.d3tal.luxin.dialogskip.macro.DefaultSectors
+import io.github.d3tal.luxin.dialogskip.macro.ScreenSector
 import io.github.d3tal.luxin.dialogskip.macro.SectorGroup
 import kotlin.math.abs
 import kotlin.math.max
@@ -24,6 +25,122 @@ object ScreenSectorDetector {
         val measuredRightInsetPct: Float?,
         val elapsedMs: Float,
     )
+
+    data class ZoomThumbMatch(
+        val xPct: Float,
+        val yPct: Float,
+        val targetTopYPct: Float,
+        val alreadyAtMax: Boolean,
+    )
+
+    /**
+     * Locates the live movable white diamond thumb (`◆`) on a vertical map zoom slider sector
+     * so dragging starts directly on the icon regardless of current map zoom level.
+     */
+    fun findZoomThumbInSlider(bitmap: Bitmap, slider: ScreenSector): ZoomThumbMatch? {
+        val w = bitmap.width
+        val h = bitmap.height
+        val x0 = (w * (slider.cx - max(slider.w * 0.65f, 0.030f))).toInt().coerceIn(0, w - 2)
+        val x1 = (w * (slider.cx + max(slider.w * 0.65f, 0.030f))).toInt().coerceIn(x0 + 2, w)
+        val y0 = (h * (slider.cy - slider.h * 0.50f)).toInt().coerceIn(0, h - 2)
+        val y1 = (h * (slider.cy + slider.h * 0.50f)).toInt().coerceIn(y0 + 2, h)
+        val roiW = x1 - x0
+        val roiH = y1 - y0
+        if (roiW < 10 || roiH < 30) return null
+        val roiPixels = IntArray(roiW * roiH)
+        bitmap.getPixels(roiPixels, 0, roiW, x0, y0, roiW, roiH)
+        return findZoomThumbFromRoi(roiPixels, x0, y0, roiW, roiH, w, h, slider)
+    }
+
+    internal fun findZoomThumbFromRoi(
+        roiPixels: IntArray,
+        roiX: Int,
+        roiY: Int,
+        roiW: Int,
+        roiH: Int,
+        fullW: Int,
+        fullH: Int,
+        slider: ScreenSector,
+    ): ZoomThumbMatch? {
+        // Search strictly between `+` (top 14%) and `-` (bottom 14%) so static icons never match
+        val padY = (roiH * 0.14f).roundToInt().coerceAtLeast(6)
+        val searchY0 = padY
+        val searchY1 = (roiH - padY).coerceAtLeast(searchY0 + 1)
+        val r = (fullH * 0.011f).roundToInt().coerceIn(5, 18)
+        val step = (r / 3).coerceAtLeast(2)
+
+        var bestScore = 0f
+        var bestAbsX = -1
+        var bestAbsY = -1
+
+        var ly = searchY0
+        while (ly <= searchY1) {
+            var lx = r
+            while (lx <= roiW - r - 1) {
+                var brightCore = 0
+                var coreTotal = 0
+                for (dy in -r..r step 2) {
+                    val py = ly + dy
+                    if (py !in 0 until roiH) continue
+                    val span = r - abs(dy)
+                    for (dx in -span..span step 2) {
+                        val px = lx + dx
+                        if (px in 0 until roiW) {
+                            coreTotal++
+                            if (isNeutralBright(roiPixels[py * roiW + px], 200)) brightCore++
+                        }
+                    }
+                }
+                val coreFill = if (coreTotal > 0) brightCore.toFloat() / coreTotal else 0f
+                if (coreFill >= 0.42f) {
+                    // Check darker border left/right outside the diamond (rejects flat bright snow)
+                    var sideDark = 0
+                    val sideOff = (r * 2.0f).roundToInt()
+                    for (dy in listOf(-r / 2, 0, r / 2)) {
+                        val py = (ly + dy).coerceIn(0, roiH - 1)
+                        val leftX = lx - sideOff
+                        val rightX = lx + sideOff
+                        if (leftX in 0 until roiW && luma(roiPixels[py * roiW + leftX]) < 175) sideDark++
+                        if (rightX in 0 until roiW && luma(roiPixels[py * roiW + rightX]) < 175) sideDark++
+                    }
+                    // Check dark vertical track above or below along the same column
+                    var trackHits = 0
+                    val trackOffStart = (r * 1.7f).roundToInt()
+                    val trackOffEnd = (r * 4.5f).roundToInt()
+                    for (off in trackOffStart..trackOffEnd step 3) {
+                        val ay = ly - off
+                        val by = ly + off
+                        if (ay in searchY0 until roiH && luma(roiPixels[ay * roiW + lx]) < 110) trackHits++
+                        if (by in 0 until searchY1 && luma(roiPixels[by * roiW + lx]) < 110) trackHits++
+                    }
+                    if (sideDark >= 3 && trackHits >= 2) {
+                        val absX = roiX + lx
+                        val distFromCenterX = abs(absX.toFloat() / fullW - slider.cx)
+                        val score = coreFill * 25f + sideDark * 2.5f + trackHits * 2f - distFromCenterX * 150f
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestAbsX = absX
+                            bestAbsY = roiY + ly
+                        }
+                    }
+                }
+                lx += step
+            }
+            ly += step
+        }
+
+        if (bestAbsX < 0) return null
+        val xPct = (bestAbsX.toFloat() / fullW).coerceIn(0.02f, 0.98f)
+        val yPct = (bestAbsY.toFloat() / fullH).coerceIn(0.02f, 0.98f)
+        val targetTopY = (slider.cy - slider.h * 0.36f).coerceIn(0.05f, 0.90f)
+        val alreadyAtMax = yPct <= (targetTopY + slider.h * 0.08f)
+        return ZoomThumbMatch(
+            xPct = xPct,
+            yPct = yPct,
+            targetTopYPct = targetTopY,
+            alreadyAtMax = alreadyAtMax,
+        )
+    }
 
     fun detectForGroup(bitmap: Bitmap, group: SectorGroup): DetectionSummary {
         val t0 = SystemClock.elapsedRealtimeNanos()

@@ -328,46 +328,42 @@ class DialogSkipEngineTest {
     }
 
     @Test
-    fun gesturePlannerProducesContiguousMultiTouchSlicesForWalksAndZoom() {
+    fun atomicGesturePlannerHoldsJoystickContinuouslyAndTimesOverlayTapsAccurately() {
         val preset = DefaultPresets.dailyRoutePreset()
 
-        // 1. Camera turn swipe + short end hold (step 14)
-        val camSlices = MacroGesturePlanner.buildSlices(preset.steps[13], 2340, 1080)
-        assertEquals(2, camSlices.size)
-        assertEquals(0, camSlices.first().startMs)
-        assertEquals(420, camSlices.last().endMs)
-        assertFalse(camSlices[0].isHold)
-        assertTrue(camSlices[1].isHold)
+        // 1. Zoom slider drag with 70ms start dwell + 60ms end hold -> single atomic stroke
+        val zoomStep = preset.steps[3].copy(holdEndMs = 60)
+        val zoomPlan = MacroGesturePlanner.buildAtomicPlan(zoomStep, 2340, 1080, startDwellMs = 70)
+        assertEquals(70 + 380 + 60, zoomPlan.totalDurationMs)
+        val zoomAtStart = MacroGesturePlanner.sampleAtFraction(zoomPlan.points, 40f / zoomPlan.totalDurationMs)
+        val zoomAtEnd = MacroGesturePlanner.sampleAtFraction(zoomPlan.points, 490f / zoomPlan.totalDurationMs)
+        assertEquals(2340 * 0.054f, zoomAtStart.x, 12f)
+        assertEquals(1080 * 0.600f, zoomAtStart.y, 12f)
+        assertEquals(1080 * 0.411f, zoomAtEnd.y, 12f)
 
-        // 2. Walk 1 (5200ms) with simultaneous Jump at 2700ms
-        val w1Slices = MacroGesturePlanner.buildSlices(preset.steps[7], 2340, 1080)
-        assertEquals(0, w1Slices.first().startMs)
-        assertEquals(5200, w1Slices.last().endMs)
-        val w1Taps = w1Slices.filter { it.tap != null }
-        assertEquals(1, w1Taps.size)
-        val jumpSlice = w1Taps.first()
-        assertEquals(2700, jumpSlice.startMs + jumpSlice.tap!!.offsetMs)
-        assertTrue(jumpSlice.tap!!.offsetMs + jumpSlice.tap!!.durationMs <= jumpSlice.durationMs)
-        for (i in 1 until w1Slices.size) {
-            assertEquals("Contiguous time", w1Slices[i - 1].endMs, w1Slices[i].startMs)
-            assertEquals("Contiguous X", w1Slices[i - 1].toX, w1Slices[i].fromX, 0.5f)
-            assertEquals("Contiguous Y", w1Slices[i - 1].toY, w1Slices[i].fromY, 0.5f)
-            assertTrue("Min slice dur >= 10ms", w1Slices[i].durationMs >= 10)
-        }
+        // 2. Walk 1 (5200ms) with simultaneous Jump at 2700ms and left veer at 4500..5200ms
+        val w1Plan = MacroGesturePlanner.buildAtomicPlan(preset.steps[7], 2340, 1080)
+        assertEquals(5200, w1Plan.totalDurationMs)
+        assertEquals(1, w1Plan.overlayTaps.size)
+        assertEquals(2700, w1Plan.overlayTaps.first().startTimeMs)
+        // At t = 2500ms (deep inside hold!), pointer must remain locked right on joystick forward (0.145, 0.640)
+        val w1MidHold = MacroGesturePlanner.sampleAtFraction(w1Plan.points, 2500f / 5200f)
+        assertEquals(2340 * 0.145f, w1MidHold.x, 14f)
+        assertEquals(1080 * 0.640f, w1MidHold.y, 14f)
+        // At t = 5000ms (during final left veer), pointer must be held at (0.080, 0.710)
+        val w1LeftVeer = MacroGesturePlanner.sampleAtFraction(w1Plan.points, 5000f / 5200f)
+        assertEquals(2340 * 0.080f, w1LeftVeer.x, 14f)
+        assertEquals(1080 * 0.710f, w1LeftVeer.y, 14f)
 
         // 3. Walk 2 (7630ms) with 2 simultaneous Dashes at 1500ms & 5800ms
-        val w2Slices = MacroGesturePlanner.buildSlices(preset.steps[14], 1560, 720)
-        assertEquals(0, w2Slices.first().startMs)
-        assertEquals(7630, w2Slices.last().endMs)
-        val w2Taps = w2Slices.filter { it.tap != null }
-        assertEquals(2, w2Taps.size)
-        assertEquals(1500, w2Taps[0].startMs + w2Taps[0].tap!!.offsetMs)
-        assertEquals(5800, w2Taps[1].startMs + w2Taps[1].tap!!.offsetMs)
-        for (i in 1 until w2Slices.size) {
-            assertEquals(w2Slices[i - 1].endMs, w2Slices[i].startMs)
-            assertEquals(w2Slices[i - 1].toX, w2Slices[i].fromX, 0.5f)
-            assertEquals(w2Slices[i - 1].toY, w2Slices[i].fromY, 0.5f)
-            assertTrue(w2Slices[i].durationMs >= 10)
+        val w2Plan = MacroGesturePlanner.buildAtomicPlan(preset.steps[14], 1560, 720)
+        assertEquals(7630, w2Plan.totalDurationMs)
+        assertEquals(2, w2Plan.overlayTaps.size)
+        assertEquals(1500, w2Plan.overlayTaps[0].startTimeMs)
+        assertEquals(5800, w2Plan.overlayTaps[1].startTimeMs)
+        for (pt in w2Plan.points) {
+            assertTrue("X in bounds", pt.x in 1f..1559f)
+            assertTrue("Y in bounds", pt.y in 1f..719f)
         }
     }
 
@@ -503,6 +499,66 @@ class DialogSkipEngineTest {
         val sliderH = mapRes.detectedHeights[DefaultSectors.MAP_ZOOM_SLIDER]
         assertNotNull("Expected MAP_ZOOM_SLIDER height detection", sliderH)
         assertEquals(0.310f, sliderH!!, 0.025f)
+    }
+
+    @Test
+    fun zoomThumbDetectorLocatesMovableDiamondIconAlongSliderTrack() {
+        val fullW = 2340
+        val fullH = 1080
+        val slider = DefaultSectors.referenceSectors().first { it.id == DefaultSectors.MAP_ZOOM_SLIDER }
+        val roiX = (fullW * (slider.cx - 0.036f)).toInt()
+        val roiY = (fullH * (slider.cy - slider.h * 0.50f)).toInt()
+        val roiW = (fullW * 0.072f).toInt()
+        val roiH = (fullH * slider.h).toInt()
+
+        fun renderWithThumbAt(thumbYPct: Float): IntArray {
+            val px = IntArray(roiW * roiH) { 0xFF3E6254.toInt() } // green map background
+            val trackLocalX = (fullW * slider.cx).roundToInt() - roiX
+            // Dark vertical slider track
+            for (ly in (roiH * 0.10f).toInt()..(roiH * 0.90f).toInt()) {
+                for (dx in -3..3) {
+                    val lx = trackLocalX + dx
+                    if (lx in 0 until roiW) px[ly * roiW + lx] = 0xFF151920.toInt()
+                }
+            }
+            // White diamond thumb at thumbYPct
+            val thumbLocalY = (fullH * thumbYPct).roundToInt() - roiY
+            val r = 13
+            for (dy in -r..r) {
+                val ly = thumbLocalY + dy
+                if (ly !in 0 until roiH) continue
+                val span = r - abs(dy)
+                for (dx in -span..span) {
+                    val lx = trackLocalX + dx
+                    if (lx in 0 until roiW) px[ly * roiW + lx] = 0xFFF4F2EC.toInt()
+                }
+            }
+            return px
+        }
+
+        // Thumb at bottom-ish 60% -> found & not yet at max
+        val match60 = ScreenSectorDetector.findZoomThumbFromRoi(
+            renderWithThumbAt(0.600f), roiX, roiY, roiW, roiH, fullW, fullH, slider,
+        )
+        assertNotNull("Expected thumb match at 60%", match60)
+        assertEquals(0.054f, match60!!.xPct, 0.008f)
+        assertEquals(0.600f, match60.yPct, 0.015f)
+        assertFalse(match60.alreadyAtMax)
+
+        // Thumb at middle 51% -> found at 51%
+        val match51 = ScreenSectorDetector.findZoomThumbFromRoi(
+            renderWithThumbAt(0.510f), roiX, roiY, roiW, roiH, fullW, fullH, slider,
+        )
+        assertNotNull("Expected thumb match at 51%", match51)
+        assertEquals(0.510f, match51!!.yPct, 0.015f)
+        assertFalse(match51.alreadyAtMax)
+
+        // Thumb already near top 42% -> detected as alreadyAtMax
+        val matchTop = ScreenSectorDetector.findZoomThumbFromRoi(
+            renderWithThumbAt(0.425f), roiX, roiY, roiW, roiH, fullW, fullH, slider,
+        )
+        assertNotNull("Expected thumb match at top", matchTop)
+        assertTrue("Top thumb should be marked alreadyAtMax", matchTop!!.alreadyAtMax)
     }
 
     private fun drawInvertedChevron(

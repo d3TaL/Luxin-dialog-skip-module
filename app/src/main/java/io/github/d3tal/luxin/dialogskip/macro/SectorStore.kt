@@ -72,6 +72,56 @@ object SectorStore {
 
     fun calibratedCount(): Int = _sectors.value.count { it.calibrated }
 
+    fun addCustomSector(
+        name: String,
+        group: SectorGroup,
+        style: SectorVisualStyle = SectorVisualStyle.BOX,
+        cx: Float = 0.50f,
+        cy: Float = 0.50f,
+    ): ScreenSector {
+        synchronized(lock) {
+            val customNum = _sectors.value.count { it.isCustom } + 1
+            val finalName = name.trim().ifBlank { "Зона #$customNum" }
+            val sector = ScreenSector(
+                id = "custom_${java.util.UUID.randomUUID().toString().take(8)}",
+                name = finalName,
+                group = group,
+                anchor = SectorAnchor.CENTER,
+                cx = cx.coerceIn(0.05f, 0.95f),
+                cy = cy.coerceIn(0.08f, 0.92f),
+                w = if (style == SectorVisualStyle.SLIDER_V) 0.06f else 0.11f,
+                h = if (style == SectorVisualStyle.SLIDER_V) 0.28f else 0.08f,
+                style = style,
+                calibrated = true,
+                isCustom = true,
+            )
+            _sectors.value = _sectors.value + sector
+            persistLocked()
+            return sector
+        }
+    }
+
+    fun renameSector(id: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        synchronized(lock) {
+            _sectors.value = _sectors.value.map { s ->
+                if (s.id == id) s.copy(name = trimmed) else s
+            }
+            persistLocked()
+        }
+    }
+
+    fun deleteCustomSector(id: String) {
+        synchronized(lock) {
+            val next = _sectors.value.filterNot { it.id == id && it.isCustom }
+            if (next.size != _sectors.value.size) {
+                _sectors.value = next
+                persistLocked()
+            }
+        }
+    }
+
     fun updateSectorPosition(id: String, cx: Float, cy: Float, markCalibrated: Boolean = true) {
         synchronized(lock) {
             val next = _sectors.value.map { s ->

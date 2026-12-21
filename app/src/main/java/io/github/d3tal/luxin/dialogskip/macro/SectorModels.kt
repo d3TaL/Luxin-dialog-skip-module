@@ -44,6 +44,7 @@ data class ScreenSector(
     val h: Float = 0.08f,
     val style: SectorVisualStyle = SectorVisualStyle.BOX,
     val calibrated: Boolean = false,
+    val isCustom: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -56,6 +57,7 @@ data class ScreenSector(
         put("h", h.toDouble())
         put("style", style.name)
         put("calibrated", calibrated)
+        if (isCustom) put("isCustom", true)
     }
 
     companion object {
@@ -77,6 +79,7 @@ data class ScreenSector(
                 h = obj.optDouble("h", 0.08).toFloat().coerceIn(0.03f, 0.60f),
                 style = style,
                 calibrated = obj.optBoolean("calibrated", false),
+                isCustom = obj.optBoolean("isCustom", false),
             )
         }
     }

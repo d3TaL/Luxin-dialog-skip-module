@@ -1,5 +1,6 @@
 package io.github.d3tal.luxin.dialogskip.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -54,7 +55,9 @@ import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
 import io.github.d3tal.luxin.dialogskip.macro.ScreenSector
+import io.github.d3tal.luxin.dialogskip.macro.SectorGroup
 import io.github.d3tal.luxin.dialogskip.macro.SectorStore
+import io.github.d3tal.luxin.dialogskip.macro.SectorVisualStyle
 import io.github.d3tal.luxin.dialogskip.macro.StepType
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -77,11 +80,14 @@ fun PresetsTabContent(
     onImportPresetJson: () -> Unit,
 ) {
     var editingPresetId by remember { mutableStateOf<String?>(null) }
+    var showSectorManager by remember { mutableStateOf(false) }
+    var showAddSectorDialog by remember { mutableStateOf(false) }
     val editingPreset = presets.firstOrNull { it.id == editingPresetId }
 
     if (editingPreset != null) {
         PresetEditorView(
             preset = editingPreset,
+            sectors = sectors,
             overlayPermGranted = overlayPermGranted,
             onBack = { editingPresetId = null },
             onUpdatePreset = { MacroStore.upsertPreset(it) },
@@ -128,13 +134,13 @@ fun PresetsTabContent(
             }
         }
 
-        // Screen Sectors Calibration Card (works across different phones!)
+        // Screen Sectors Calibration & Custom Zone Card
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val calibratedCount = sectors.count { it.calibrated }
                 Text("Разметка секторов", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Подстраивает зоны нажатий, джойстик и зум под экран вашего телефона. Настроено: $calibratedCount из ${sectors.size}.",
+                    "Настроено: $calibratedCount из ${sectors.size}. Любой шаг пресета можно привязать к сектору — тогда координаты сами подстроятся под экран.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -148,6 +154,53 @@ fun PresetsTabContent(
                     }
                     OutlinedButton(onClick = onAutoAdaptSectors) {
                         Text("Авто-подгон")
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { showSectorManager = !showSectorManager }) {
+                        Text(if (showSectorManager) "Скрыть список секторов" else "Сектора и свои зоны (${sectors.size})")
+                    }
+                    TextButton(onClick = { showAddSectorDialog = true }) {
+                        Text("+ Свой сектор")
+                    }
+                }
+                AnimatedVisibility(visible = showSectorManager) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SectorGroup.entries.forEach { grp ->
+                            val grpList = sectors.filter { it.group == grp }
+                            if (grpList.isNotEmpty()) {
+                                Text(
+                                    grp.title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                grpList.forEach { sec ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            "${if (sec.calibrated) "✓ " else ""}${sec.name} (${(sec.cx * 100).roundToInt()}%, ${(sec.cy * 100).roundToInt()}%)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (sec.isCustom) {
+                                            IconButton(
+                                                onClick = { SectorStore.deleteCustomSector(sec.id) },
+                                                modifier = Modifier.size(28.dp),
+                                            ) {
+                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Удалить", modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -287,12 +340,81 @@ fun PresetsTabContent(
 
         Spacer(Modifier.height(16.dp))
     }
+
+    if (showAddSectorDialog) {
+        AddCustomSectorDialog(
+            onDismiss = { showAddSectorDialog = false },
+            onCreate = { name, group, style ->
+                SectorStore.addCustomSector(name = name, group = group, style = style)
+                showAddSectorDialog = false
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddCustomSectorDialog(
+    onDismiss: () -> Unit,
+    onCreate: (name: String, group: SectorGroup, style: SectorVisualStyle) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var group by remember { mutableStateOf(SectorGroup.HUD) }
+    var style by remember { mutableStateOf(SectorVisualStyle.BOX) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Новый сектор") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Название (например: Инвентарь)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("Слой разметки", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectorGroup.entries.forEach { g ->
+                        FilterChip(
+                            selected = group == g,
+                            onClick = { group = g },
+                            label = { Text(g.title) },
+                        )
+                    }
+                }
+                Text("Тип элемента", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        SectorVisualStyle.BOX to "Кнопка",
+                        SectorVisualStyle.SLIDER_V to "Слайдер",
+                    ).forEach { (st, title) ->
+                        FilterChip(
+                            selected = style == st,
+                            onClick = { style = st },
+                            label = { Text(title) },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onCreate(name, group, style) }) {
+                Text("Создать")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PresetEditorView(
     preset: MacroPreset,
+    sectors: List<ScreenSector>,
     overlayPermGranted: Boolean,
     onBack: () -> Unit,
     onUpdatePreset: (MacroPreset) -> Unit,
@@ -300,6 +422,7 @@ private fun PresetEditorView(
 ) {
     var nameText by remember(preset.id) { mutableStateOf(preset.name) }
     var editingStep by remember { mutableStateOf<MacroStep?>(null) }
+    var showAddBySectorDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -364,8 +487,11 @@ private fun PresetEditorView(
             }
         }
 
-        // Manual quick-add step chips
+        // Quick-add step buttons (including direct binding to a Sector!)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { showAddBySectorDialog = true }) {
+                Text("+ По сектору")
+            }
             OutlinedButton(onClick = {
                 val step = MacroStep(label = "Нажатие #${preset.steps.size + 1}", type = StepType.TAP)
                 onUpdatePreset(preset.copy(steps = preset.steps + step))
@@ -436,24 +562,32 @@ private fun PresetEditorView(
                             "${idx + 1}. ${step.label.ifBlank { typeTitle }}",
                             style = MaterialTheme.typography.bodyMedium,
                         )
-                        val sectorName = step.sectorId?.let { SectorStore.getSector(it)?.name }
+                        val sector = step.sectorId?.let { id -> sectors.firstOrNull { it.id == id } }
                         val desc = when (step.type) {
                             StepType.WAIT -> "${step.durationMs} мс"
                             StepType.TAP -> buildString {
                                 append(typeTitle)
-                                if (sectorName != null) append(" · [$sectorName]")
+                                if (sector != null) append(" · сектор «${sector.name}»")
                                 else append(" (${(step.x1 * 100).roundToInt()}%, ${(step.y1 * 100).roundToInt()}%)")
                                 append(" · пауза ${step.delayAfterMs} мс")
                             }
-                            StepType.HOLD -> "${step.durationMs} мс (${(step.x1 * 100).roundToInt()}%, ${(step.y1 * 100).roundToInt()}%) · пауза ${step.delayAfterMs} мс"
+                            StepType.HOLD -> buildString {
+                                append("Удерж. ${step.durationMs} мс")
+                                if (sector != null) append(" · сектор «${sector.name}»")
+                                else append(" (${(step.x1 * 100).roundToInt()}%, ${(step.y1 * 100).roundToInt()}%)")
+                                append(" · пауза ${step.delayAfterMs} мс")
+                            }
                             StepType.PINCH -> buildString {
                                 append(typeTitle)
-                                if (sectorName != null) append(" · [$sectorName]")
+                                if (sector != null) append(" · сектор «${sector.name}»")
                                 append(" · ${step.durationMs} мс · пауза ${step.delayAfterMs} мс")
                             }
                             StepType.SWIPE -> buildString {
-                                if (sectorName != null) append("[$sectorName] ")
-                                else append("(${(step.x1 * 100).roundToInt()}%,${(step.y1 * 100).roundToInt()}%)→(${(step.x2 * 100).roundToInt()}%,${(step.y2 * 100).roundToInt()}%)")
+                                if (sector != null) {
+                                    append("Сектор «${sector.name}»")
+                                } else {
+                                    append("(${(step.x1 * 100).roundToInt()}%,${(step.y1 * 100).roundToInt()}%)→(${(step.x2 * 100).roundToInt()}%,${(step.y2 * 100).roundToInt()}%)")
+                                }
                                 if (step.extraSegments.isNotEmpty()) {
                                     append(" · всего ${step.totalGestureDurationMs()} мс")
                                 } else if (step.holdEndMs > 0) {
@@ -501,9 +635,23 @@ private fun PresetEditorView(
         Spacer(Modifier.height(20.dp))
     }
 
+    if (showAddBySectorDialog) {
+        PickSectorForNewStepDialog(
+            sectors = sectors,
+            onDismiss = { showAddBySectorDialog = false },
+            onSelect = { sector ->
+                val step = createStepForSector(sector)
+                onUpdatePreset(preset.copy(steps = preset.steps + step))
+                showAddBySectorDialog = false
+                editingStep = step
+            },
+        )
+    }
+
     editingStep?.let { step ->
         StepEditDialog(
             step = step,
+            sectors = sectors,
             onDismiss = { editingStep = null },
             onSave = { updated ->
                 val list = preset.steps.map { if (it.id == updated.id) updated else it }
@@ -514,10 +662,108 @@ private fun PresetEditorView(
     }
 }
 
+private fun createStepForSector(sector: ScreenSector): MacroStep = when (sector.style) {
+    SectorVisualStyle.SLIDER_V -> MacroStep(
+        label = sector.name,
+        type = StepType.SWIPE,
+        x1 = sector.cx,
+        y1 = (sector.cy + sector.h * 0.25f).coerceIn(0.02f, 0.98f),
+        x2 = sector.cx,
+        y2 = (sector.cy - sector.h * 0.36f).coerceIn(0.02f, 0.98f),
+        durationMs = 380,
+        holdEndMs = 0,
+        delayAfterMs = 700,
+        sectorId = sector.id,
+    )
+    SectorVisualStyle.JOYSTICK -> MacroStep(
+        label = "Идти вперёд",
+        type = StepType.SWIPE,
+        x1 = sector.cx,
+        y1 = sector.cy,
+        x2 = sector.cx,
+        y2 = (sector.cy - 0.13f).coerceIn(0.02f, 0.98f),
+        durationMs = 120,
+        holdEndMs = 2000,
+        delayAfterMs = 300,
+        sectorId = sector.id,
+    )
+    SectorVisualStyle.PINCH_ZONE -> MacroStep(
+        label = sector.name,
+        type = StepType.PINCH,
+        x1 = sector.cx,
+        y1 = sector.cy,
+        x2 = 0.065f,
+        y2 = 0.250f,
+        durationMs = 420,
+        delayAfterMs = 550,
+        repeatCount = 2,
+        sectorId = sector.id,
+    )
+    SectorVisualStyle.BOX -> MacroStep(
+        label = sector.name,
+        type = StepType.TAP,
+        x1 = sector.cx,
+        y1 = sector.cy,
+        durationMs = 45,
+        delayAfterMs = 700,
+        sectorId = sector.id,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PickSectorForNewStepDialog(
+    sectors: List<ScreenSector>,
+    onDismiss: () -> Unit,
+    onSelect: (ScreenSector) -> Unit,
+) {
+    var activeGroup by remember { mutableStateOf(SectorGroup.HUD) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Выберите сектор") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectorGroup.entries.forEach { g ->
+                        FilterChip(
+                            selected = activeGroup == g,
+                            onClick = { activeGroup = g },
+                            label = { Text(g.title) },
+                        )
+                    }
+                }
+                val list = sectors.filter { it.group == activeGroup }
+                list.forEach { sec ->
+                    OutlinedButton(
+                        onClick = { onSelect(sec) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val suffix = when (sec.style) {
+                            SectorVisualStyle.SLIDER_V -> " (слайдер)"
+                            SectorVisualStyle.JOYSTICK -> " (ходьба)"
+                            SectorVisualStyle.PINCH_ZONE -> " (зум)"
+                            SectorVisualStyle.BOX -> ""
+                        }
+                        Text("${sec.name}$suffix")
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StepEditDialog(
     step: MacroStep,
+    sectors: List<ScreenSector>,
     onDismiss: () -> Unit,
     onSave: (MacroStep) -> Unit,
 ) {
@@ -532,6 +778,13 @@ private fun StepEditDialog(
     var delayAfterMs by remember(step.id) { mutableIntStateOf(step.delayAfterMs) }
     var repeatCount by remember(step.id) { mutableIntStateOf(step.repeatCount) }
     var sectorId by remember(step.id) { mutableStateOf(step.sectorId) }
+    var pickerGroup by remember(step.id) {
+        mutableStateOf(
+            sectors.firstOrNull { it.id == step.sectorId }?.group ?: SectorGroup.HUD,
+        )
+    }
+
+    val linkedSector = sectorId?.let { id -> sectors.firstOrNull { it.id == id } }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -548,6 +801,8 @@ private fun StepEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                Text("Тип действия", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
                         StepType.TAP to "Тап",
@@ -560,7 +815,10 @@ private fun StepEditDialog(
                             selected = type == t,
                             onClick = {
                                 type = t
-                                if (t == StepType.WAIT && durationMs < 200) durationMs = 1000
+                                if (t == StepType.WAIT) {
+                                    sectorId = null
+                                    if (durationMs < 200) durationMs = 1000
+                                }
                                 if (t == StepType.SWIPE && durationMs < 80) durationMs = 250
                                 if (t == StepType.PINCH) {
                                     if (durationMs < 200) durationMs = 420
@@ -570,58 +828,191 @@ private fun StepEditDialog(
                                     }
                                 }
                                 if (t == StepType.HOLD && durationMs < 200) durationMs = 800
-                                if (t == StepType.TAP && durationMs > 200) durationMs = 40
+                                if (t == StepType.TAP && durationMs > 200) durationMs = 45
                             },
                             label = { Text(title) },
                         )
                     }
                 }
 
-                if (sectorId != null && type != StepType.WAIT) {
-                    val linkedName = SectorStore.getSector(sectorId)?.name ?: sectorId!!
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                // Clear mode toggle: Bind to Sector vs Manual Coordinates
+                if (type != StepType.WAIT) {
+                    Text("Куда направлено действие", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = linkedSector != null,
+                            onClick = {
+                                if (sectorId == null) {
+                                    val fallback = sectors.firstOrNull { it.group == pickerGroup } ?: sectors.firstOrNull()
+                                    if (fallback != null) {
+                                        sectorId = fallback.id
+                                        x1 = fallback.cx
+                                        y1 = fallback.cy
+                                    }
+                                }
+                            },
+                            label = { Text("По сектору") },
+                        )
+                        FilterChip(
+                            selected = linkedSector == null,
+                            onClick = { sectorId = null },
+                            label = { Text("Свои координаты") },
+                        )
+                    }
+
+                    if (linkedSector != null) {
+                        // Layer & sector selector
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SectorGroup.entries.forEach { g ->
+                                FilterChip(
+                                    selected = pickerGroup == g,
+                                    onClick = { pickerGroup = g },
+                                    label = { Text(g.title) },
+                                )
+                            }
+                        }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            sectors.filter { it.group == pickerGroup }.forEach { sec ->
+                                FilterChip(
+                                    selected = sec.id == sectorId,
+                                    onClick = {
+                                        sectorId = sec.id
+                                        x1 = sec.cx
+                                        y1 = sec.cy
+                                        if (sec.style == SectorVisualStyle.SLIDER_V && type == StepType.SWIPE) {
+                                            x2 = sec.cx
+                                            y2 = (sec.cy - sec.h * 0.36f).coerceIn(0.02f, 0.98f)
+                                        } else if (sec.style == SectorVisualStyle.JOYSTICK && type == StepType.SWIPE) {
+                                            x2 = sec.cx
+                                            y2 = (sec.cy - 0.13f).coerceIn(0.02f, 0.98f)
+                                            if (holdEndMs == 0) holdEndMs = 2000
+                                        }
+                                    },
+                                    label = { Text(sec.name) },
+                                )
+                            }
+                        }
+
+                        // Plain-Russian explanation instead of raw A/B coordinates!
+                        val explanation = when {
+                            type == StepType.SWIPE && linkedSector.style == SectorVisualStyle.SLIDER_V ->
+                                "Найдёт иконку бегунка на «${linkedSector.name}» и проведёт вверх до максимума."
+                            type == StepType.SWIPE && linkedSector.style == SectorVisualStyle.JOYSTICK ->
+                                "Старт автоматически из центра «${linkedSector.name}». Выберите направление и время ходьбы ниже."
+                            type == StepType.PINCH ->
+                                "2-пальцевый зум по центру «${linkedSector.name}»."
+                            else ->
+                                "Координаты берутся из сектора «${linkedSector.name}» (${(linkedSector.cx * 100).roundToInt()}%, ${(linkedSector.cy * 100).roundToInt()}%). Подвинуть его можно в «Разметке в игре»."
+                        }
                         Text(
-                            "Сектор: $linkedName",
+                            explanation,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        TextButton(onClick = { sectorId = null }) {
-                            Text("Отвязать")
+
+                        // Direction selector for Slider or Joystick (zero raw A/B math!)
+                        if (type == StepType.SWIPE && linkedSector.style == SectorVisualStyle.SLIDER_V) {
+                            val swipeUp = y2 <= y1
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = swipeUp,
+                                    onClick = {
+                                        y1 = (linkedSector.cy + linkedSector.h * 0.25f).coerceIn(0.02f, 0.98f)
+                                        y2 = (linkedSector.cy - linkedSector.h * 0.36f).coerceIn(0.02f, 0.98f)
+                                    },
+                                    label = { Text("↑ Приблизить") },
+                                )
+                                FilterChip(
+                                    selected = !swipeUp,
+                                    onClick = {
+                                        y1 = (linkedSector.cy - linkedSector.h * 0.25f).coerceIn(0.02f, 0.98f)
+                                        y2 = (linkedSector.cy + linkedSector.h * 0.36f).coerceIn(0.02f, 0.98f)
+                                    },
+                                    label = { Text("↓ Отдалить") },
+                                )
+                            }
+                        } else if (type == StepType.SWIPE && linkedSector.style == SectorVisualStyle.JOYSTICK) {
+                            Text("Направление движения", style = MaterialTheme.typography.bodySmall)
+                            val dirs = listOf(
+                                Triple("↑ Вперёд", 0.00f, -0.13f),
+                                Triple("↖ Влево-вперёд", -0.06f, -0.10f),
+                                Triple("↗ Вправо-вперёд", 0.06f, -0.10f),
+                                Triple("← Влево", -0.07f, 0.00f),
+                                Triple("→ Вправо", 0.07f, 0.00f),
+                                Triple("↓ Назад", 0.00f, 0.13f),
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                dirs.forEach { (dirLabel, dx, dy) ->
+                                    val isCur = kotlin.math.abs((x2 - x1) - dx) < 0.025f && kotlin.math.abs((y2 - y1) - dy) < 0.035f
+                                    FilterChip(
+                                        selected = isCur,
+                                        onClick = {
+                                            x1 = linkedSector.cx
+                                            y1 = linkedSector.cy
+                                            x2 = (linkedSector.cx + dx).coerceIn(0.02f, 0.98f)
+                                            y2 = (linkedSector.cy + dy).coerceIn(0.02f, 0.98f)
+                                        },
+                                        label = { Text(dirLabel) },
+                                    )
+                                }
+                            }
+                            Text("Время удержания (ходьбы): $holdEndMs мс", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = holdEndMs.coerceIn(0, 10_000).toFloat(),
+                                onValueChange = { holdEndMs = (it / 100f).roundToInt() * 100 },
+                                valueRange = 0f..10_000f,
+                            )
+                        } else if (type == StepType.SWIPE) {
+                            // SWIPE attached to a normal BOX sector -> show end point clearly
+                            Text("Куда провести от сектора: X ${(x2 * 100).roundToInt()}% · Y ${(y2 * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                            Slider(value = x2, onValueChange = { x2 = it }, valueRange = 0.02f..0.98f)
+                            Slider(value = y2, onValueChange = { y2 = it }, valueRange = 0.02f..0.98f)
+                            Text("Удержание в конце: $holdEndMs мс", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = holdEndMs.coerceIn(0, 10_000).toFloat(),
+                                onValueChange = { holdEndMs = (it / 100f).roundToInt() * 100 },
+                                valueRange = 0f..10_000f,
+                            )
+                        }
+                    } else {
+                        // Manual coordinate mode with plain Russian labels
+                        val point1Title = when (type) {
+                            StepType.SWIPE -> "Начало свайпа (откуда вести): X ${(x1 * 100).roundToInt()}% · Y ${(y1 * 100).roundToInt()}%"
+                            StepType.PINCH -> "Центр зума: X ${(x1 * 100).roundToInt()}% · Y ${(y1 * 100).roundToInt()}%"
+                            else -> "Куда нажать: X ${(x1 * 100).roundToInt()}% · Y ${(y1 * 100).roundToInt()}%"
+                        }
+                        Text(point1Title, style = MaterialTheme.typography.bodySmall)
+                        Slider(value = x1, onValueChange = { x1 = it }, valueRange = 0.02f..0.98f)
+                        Slider(value = y1, onValueChange = { y1 = it }, valueRange = 0.02f..0.98f)
+
+                        if (type == StepType.SWIPE) {
+                            Text("Конец свайпа (куда вести): X ${(x2 * 100).roundToInt()}% · Y ${(y2 * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                            Slider(value = x2, onValueChange = { x2 = it }, valueRange = 0.02f..0.98f)
+                            Slider(value = y2, onValueChange = { y2 = it }, valueRange = 0.02f..0.98f)
+
+                            Text("Удержание пальца в конце (ходьба): $holdEndMs мс", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = holdEndMs.coerceIn(0, 10_000).toFloat(),
+                                onValueChange = { holdEndMs = (it / 100f).roundToInt() * 100 },
+                                valueRange = 0f..10_000f,
+                            )
                         }
                     }
                 }
 
                 if (type == StepType.PINCH) {
-                    Text("Размах зума: ${(x2 * 100).roundToInt()}% → ${(y2 * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                    Text("Сила приближения: ${(x2 * 100).roundToInt()}% → ${(y2 * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
                     Slider(value = y2.coerceIn(0.10f, 0.38f), onValueChange = { y2 = it }, valueRange = 0.10f..0.38f)
-                }
-
-                if (type != StepType.WAIT) {
-                    Text("Точка A: X ${(x1 * 100).roundToInt()}% · Y ${(y1 * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                    Slider(value = x1, onValueChange = { x1 = it }, valueRange = 0.02f..0.98f)
-                    Slider(value = y1, onValueChange = { y1 = it }, valueRange = 0.02f..0.98f)
-                }
-
-                if (type == StepType.SWIPE) {
-                    Text("Точка B: X ${(x2 * 100).roundToInt()}% · Y ${(y2 * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                    Slider(value = x2, onValueChange = { x2 = it }, valueRange = 0.02f..0.98f)
-                    Slider(value = y2, onValueChange = { y2 = it }, valueRange = 0.02f..0.98f)
-
-                    Text("Удержание в точке B (для ходьбы): $holdEndMs мс", style = MaterialTheme.typography.bodySmall)
-                    Slider(
-                        value = holdEndMs.coerceIn(0, 10_000).toFloat(),
-                        onValueChange = { holdEndMs = (it / 100f).roundToInt() * 100 },
-                        valueRange = 0f..10_000f,
-                    )
                 }
 
                 if (type == StepType.HOLD || type == StepType.SWIPE || type == StepType.PINCH || type == StepType.WAIT) {
                     val maxDur = if (type == StepType.WAIT) 15_000f else 10_000f
-                    Text("Длительность: $durationMs мс", style = MaterialTheme.typography.bodySmall)
+                    val durLabel = when (type) {
+                        StepType.WAIT -> "Длительность паузы"
+                        StepType.SWIPE -> "Скорость свайпа"
+                        else -> "Длительность"
+                    }
+                    Text("$durLabel: $durationMs мс", style = MaterialTheme.typography.bodySmall)
                     Slider(
                         value = durationMs.coerceIn(50, maxDur.toInt()).toFloat(),
                         onValueChange = { durationMs = ((it / 50f).roundToInt() * 50).coerceAtLeast(50) },

@@ -890,7 +890,31 @@ class OverlayService : Service() {
                 runAutoCalibrateCurrentGroup()
             }.apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+            },
+        )
+        actionRow.addView(
+            makeActionButton("+ Зона", colorPurple, Color.WHITE) {
+                val created = SectorStore.addCustomSector(
+                    name = "",
+                    group = sectorMarkupGroup,
+                    style = SectorVisualStyle.BOX,
+                    cx = 0.50f,
+                    cy = 0.50f,
+                )
+                markup.setSectors(SectorStore.getSectorsForGroup(sectorMarkupGroup))
+                Toast.makeText(
+                    this@OverlayService,
+                    "Добавлена «${created.name}» — перетащите на нужную кнопку",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(4) }
             },
         )
         actionRow.addView(
@@ -898,11 +922,11 @@ class OverlayService : Service() {
                 pauseSectorMarkupToPlay()
             }.apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(dp(9), dp(6), dp(9), dp(6))
+                setPadding(dp(8), dp(6), dp(8), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { marginStart = dp(5) }
+                ).apply { marginStart = dp(4) }
             },
         )
         actionRow.addView(
@@ -913,11 +937,11 @@ class OverlayService : Service() {
                 Toast.makeText(this@OverlayService, "Слой «${sectorMarkupGroup.title}» подогнан под экран", Toast.LENGTH_SHORT).show()
             }.apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(9), dp(6), dp(9), dp(6))
+                setPadding(dp(8), dp(6), dp(8), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { marginStart = dp(5) }
+                ).apply { marginStart = dp(4) }
             },
         )
         actionRow.addView(
@@ -926,11 +950,11 @@ class OverlayService : Service() {
                 Toast.makeText(this@OverlayService, "Разметка сохранена", Toast.LENGTH_SHORT).show()
             }.apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setPadding(dp(9), dp(6), dp(9), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { marginStart = dp(5) }
+                ).apply { marginStart = dp(4) }
             },
         )
         bar.addView(actionRow)

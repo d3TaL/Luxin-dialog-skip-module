@@ -20,11 +20,14 @@ import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.ScreenSector
 import io.github.d3tal.luxin.dialogskip.macro.SectorStore
+import io.github.d3tal.luxin.dialogskip.macro.SectorVisualStyle
 import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
+import io.github.d3tal.luxin.dialogskip.vision.ScreenSectorDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -406,6 +409,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun executeMacroStep(rawStep: MacroStep, stepNumber: Int, totalSteps: Int) {
+        val linkedSector = rawStep.sectorId?.let { SectorStore.getSector(it) }
         val step = rawStep.resolveWithSectors { SectorStore.getSector(it) }
         val repeats = step.repeatCount.coerceIn(1, 50)
         for (rep in 1..repeats) {
@@ -425,7 +429,10 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                             "${step.sectorId?.let { "[$it] " } ?: ""}(${step.label})",
                     )
                     dispatchPathGestureAwait(
-                        path = Path().apply { moveTo(x, y) },
+                        path = Path().apply {
+                            moveTo(x, y)
+                            lineTo((x + 0.5f).coerceAtMost(screen.width - 1f), y)
+                        },
                         durationMs = dur,
                     )
                 }
@@ -433,11 +440,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     val (x, y) = screen.toTapPoint(step.x1, step.y1)
                     val dur = step.durationMs.coerceIn(50, 30_000).toLong()
                     DiagnosticLogStore.log("MACRO", "Step $stepNumber/$totalSteps HOLD (${x.toInt()},${y.toInt()}) ${dur}ms (${step.label})")
-                    if (step.overlayTaps.isNotEmpty()) {
-                        dispatchPlannedMultiTouch(step, screen.width, screen.height)
-                    } else {
-                        dispatchSingleHold(x, y, dur)
-                    }
+                    dispatchAtomicGesture(step, screen.width, screen.height, startDwellMs = 0)
                 }
                 StepType.PINCH -> {
                     val (cx, cy) = screen.toTapPoint(step.x1, step.y1)
@@ -460,29 +463,85 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     )
                 }
                 StepType.SWIPE -> {
-                    val (x1, y1) = screen.toTapPoint(step.x1, step.y1)
-                    val (x2, y2) = screen.toTapPoint(step.x2, step.y2)
-                    val moveMs = step.durationMs.coerceIn(20, 10_000).toLong()
-                    val holdEndMs = step.holdEndMs.coerceIn(0, 30_000).toLong()
-                    DiagnosticLogStore.log(
-                        "MACRO",
-                        "Step $stepNumber/$totalSteps SWIPE (${x1.toInt()},${y1.toInt()})->(${x2.toInt()},${y2.toInt()}) " +
-                            "move=${moveMs}ms hold=${holdEndMs}ms segs=${step.extraSegments.size} taps=${step.overlayTaps.size} (${step.label})",
-                    )
-                    if (holdEndMs > 0L || step.extraSegments.isNotEmpty() || step.overlayTaps.isNotEmpty()) {
-                        dispatchPlannedMultiTouch(step, screen.width, screen.height)
-                    } else {
-                        val path = Path().apply {
-                            moveTo(x1, y1)
-                            lineTo(x2, y2)
+                    // For vertical zoom slider sectors, visually locate the live diamond thumb icon first!
+                    var effectiveStep = step
+                    var dwellMs = 0
+                    var skipAlreadyAtMax = false
+                    if (linkedSector != null && linkedSector.style == SectorVisualStyle.SLIDER_V) {
+                        dwellMs = 70
+                        val thumb = detectLiveSliderThumb(linkedSector)
+                        if (thumb != null) {
+                            DiagnosticLogStore.log(
+                                "MACRO",
+                                "Slider thumb recognized at (${(thumb.xPct * 100).toInt()}%,${(thumb.yPct * 100).toInt()}%) " +
+                                    "-> targetY=${(thumb.targetTopYPct * 100).toInt()}% alreadyMax=${thumb.alreadyAtMax}",
+                            )
+                            if (thumb.alreadyAtMax && step.y2 < step.y1) {
+                                skipAlreadyAtMax = true
+                            } else {
+                                val targetY = if (step.y2 < step.y1) {
+                                    thumb.targetTopYPct
+                                } else {
+                                    (linkedSector.cy + linkedSector.h * 0.36f).coerceIn(0.05f, 0.95f)
+                                }
+                                effectiveStep = step.copy(
+                                    x1 = thumb.xPct,
+                                    y1 = thumb.yPct,
+                                    x2 = thumb.xPct,
+                                    y2 = targetY,
+                                    holdEndMs = step.holdEndMs.coerceAtLeast(60),
+                                )
+                            }
+                        } else {
+                            DiagnosticLogStore.warn(
+                                "MACRO",
+                                "Slider thumb not detected visually — falling back to calibrated slider track",
+                            )
                         }
-                        dispatchPathGestureAwait(path = path, durationMs = moveMs)
+                    }
+
+                    if (!skipAlreadyAtMax) {
+                        val (x1, y1) = screen.toTapPoint(effectiveStep.x1, effectiveStep.y1)
+                        val (x2, y2) = screen.toTapPoint(effectiveStep.x2, effectiveStep.y2)
+                        val moveMs = effectiveStep.durationMs.coerceIn(20, 10_000).toLong()
+                        val holdEndMs = effectiveStep.holdEndMs.coerceIn(0, 30_000).toLong()
+                        DiagnosticLogStore.log(
+                            "MACRO",
+                            "Step $stepNumber/$totalSteps SWIPE (${x1.toInt()},${y1.toInt()})->(${x2.toInt()},${y2.toInt()}) " +
+                                "move=${moveMs}ms hold=${holdEndMs}ms dwell=${dwellMs}ms " +
+                                "segs=${effectiveStep.extraSegments.size} taps=${effectiveStep.overlayTaps.size} (${effectiveStep.label})",
+                        )
+                        if (holdEndMs > 0L || dwellMs > 0 || effectiveStep.extraSegments.isNotEmpty() || effectiveStep.overlayTaps.isNotEmpty()) {
+                            dispatchAtomicGesture(effectiveStep, screen.width, screen.height, startDwellMs = dwellMs)
+                        } else {
+                            val path = Path().apply {
+                                moveTo(x1, y1)
+                                lineTo(x2, y2)
+                            }
+                            dispatchPathGestureAwait(path = path, durationMs = moveMs)
+                        }
                     }
                 }
             }
             if (step.delayAfterMs > 0) {
                 delay(step.delayAfterMs.toLong())
             }
+        }
+    }
+
+    private suspend fun detectLiveSliderThumb(slider: ScreenSector): ScreenSectorDetector.ZoomThumbMatch? {
+        if (!refreshScreenshotCapability()) return null
+        val bmp = withTimeoutOrNull(1800L) {
+            suspendCancellableCoroutine<Bitmap?> { cont ->
+                captureBitmapForCalibration { bitmap, _ ->
+                    if (cont.isActive) cont.resume(bitmap)
+                }
+            }
+        } ?: return null
+        return try {
+            ScreenSectorDetector.findZoomThumbInSlider(bmp, slider)
+        } finally {
+            bmp.recycle()
         }
     }
 
@@ -538,107 +597,67 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         return dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build(), durationMs)
     }
 
-    private suspend fun dispatchSingleHold(x: Float, y: Float, totalHoldMs: Long) {
-        val stroke = GestureDescription.StrokeDescription(
-            Path().apply { moveTo(x, y) },
-            0L,
-            totalHoldMs,
-            false,
+    /**
+     * Executes a Hold, Swipe+Hold, or multi-segment Joystick Walk + simultaneous 2nd-finger taps
+     * inside ONE SINGLE atomic [GestureDescription] (no `continueStroke` roundtrips!).
+     * Guarantees continuous pointer hold on Android 15-17 / Samsung without dropping after the initial swipe.
+     */
+    private suspend fun dispatchAtomicGesture(
+        step: MacroStep,
+        screenWidth: Int,
+        screenHeight: Int,
+        startDwellMs: Int = 0,
+    ) {
+        val plan = MacroGesturePlanner.buildAtomicPlan(
+            step = step,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            startDwellMs = startDwellMs,
         )
+        if (plan.points.isEmpty()) return
+
+        val mainPath = Path().apply {
+            moveTo(plan.points.first().x, plan.points.first().y)
+            for (i in 1 until plan.points.size) {
+                lineTo(plan.points[i].x, plan.points[i].y)
+            }
+        }
+        val builder = GestureDescription.Builder().addStroke(
+            GestureDescription.StrokeDescription(mainPath, 0L, plan.totalDurationMs.toLong(), false),
+        )
+        for (tap in plan.overlayTaps) {
+            val tapPath = Path().apply {
+                moveTo(tap.xPx, tap.yPx)
+                lineTo((tap.xPx + 1f).coerceAtMost((screenWidth - 1).toFloat()), tap.yPx)
+            }
+            builder.addStroke(
+                GestureDescription.StrokeDescription(
+                    tapPath,
+                    tap.startTimeMs.toLong(),
+                    tap.durationMs.toLong(),
+                    false,
+                ),
+            )
+        }
+
+        val lastPt = plan.points.last()
         var completed = false
         try {
-            completed = dispatchGestureAwait(
-                GestureDescription.Builder().addStroke(stroke).build(),
-                totalHoldMs,
-            )
+            completed = dispatchGestureAwait(builder.build(), plan.totalDurationMs.toLong())
         } finally {
             if (!completed) {
-                // Cancel any in-flight long hold cleanly so virtual finger lifts immediately
+                // Immediately interrupt any in-flight long gesture so virtual fingers lift cleanly
                 runCatching {
                     val release = GestureDescription.StrokeDescription(
-                        Path().apply { moveTo(x, y) },
+                        Path().apply {
+                            moveTo(lastPt.x, lastPt.y)
+                            lineTo((lastPt.x + 0.5f).coerceAtMost((screenWidth - 1).toFloat()), lastPt.y)
+                        },
                         0L,
                         15L,
                         false,
                     )
                     dispatchGesture(GestureDescription.Builder().addStroke(release).build(), null, null)
-                }
-            }
-        }
-    }
-
-    /**
-     * Executes a continuous single- or multi-segment drag/joystick path with optional
-     * simultaneous 2nd-finger overlay taps (e.g. Jump / Dash while walking).
-     * Uses wall-clock compensation across slices so IPC overhead never accumulates drift.
-     */
-    private suspend fun dispatchPlannedMultiTouch(step: MacroStep, screenWidth: Int, screenHeight: Int) {
-        val slices = MacroGesturePlanner.buildSlices(step, screenWidth, screenHeight)
-        if (slices.isEmpty()) return
-
-        val gestureStartWallMs = SystemClock.elapsedRealtime()
-        var currentStroke: GestureDescription.StrokeDescription? = null
-        var lastX = slices.first().fromX
-        var lastY = slices.first().fromY
-        var needRelease = false
-        var inFlight = false
-        var finishedAll = false
-
-        try {
-            for ((index, slice) in slices.withIndex()) {
-                val isFirst = index == 0
-                val willContinue = index < slices.lastIndex
-                val elapsed = SystemClock.elapsedRealtime() - gestureStartWallMs
-                val durMs = when {
-                    isFirst -> slice.durationMs.toLong()
-                    slice.tap != null -> slice.durationMs.toLong()
-                    slice.isHold -> (slice.endMs - elapsed).coerceAtLeast(20L)
-                    else -> slice.durationMs.toLong()
-                }
-
-                val fingerPath = Path().apply {
-                    moveTo(slice.fromX, slice.fromY)
-                    if (!slice.isHold) {
-                        lineTo(slice.toX, slice.toY)
-                    }
-                }
-                val primaryStroke = if (isFirst || currentStroke == null) {
-                    GestureDescription.StrokeDescription(fingerPath, 0L, durMs, willContinue)
-                } else {
-                    currentStroke.continueStroke(fingerPath, 0L, durMs, willContinue)
-                }
-                currentStroke = primaryStroke
-                lastX = slice.toX
-                lastY = slice.toY
-                needRelease = willContinue
-
-                val builder = GestureDescription.Builder().addStroke(primaryStroke)
-                slice.tap?.let { tap ->
-                    val tapPath = Path().apply { moveTo(tap.xPx, tap.yPx) }
-                    val safeOffset = tap.offsetMs.toLong().coerceIn(5L, (durMs - 20L).coerceAtLeast(5L))
-                    val safeTapDur = tap.durationMs.toLong().coerceIn(20L, (durMs - safeOffset).coerceAtLeast(20L))
-                    builder.addStroke(GestureDescription.StrokeDescription(tapPath, safeOffset, safeTapDur, false))
-                }
-
-                inFlight = true
-                val ok = dispatchGestureAwait(builder.build(), durMs)
-                inFlight = false
-                if (!ok) {
-                    needRelease = false
-                    return
-                }
-            }
-            finishedAll = true
-        } finally {
-            if (!finishedAll) {
-                runCatching {
-                    val releasePath = Path().apply { moveTo(lastX, lastY) }
-                    val releaseStroke = if (!inFlight && needRelease && currentStroke != null) {
-                        currentStroke.continueStroke(releasePath, 0L, 15L, false)
-                    } else {
-                        GestureDescription.StrokeDescription(releasePath, 0L, 15L, false)
-                    }
-                    dispatchGesture(GestureDescription.Builder().addStroke(releaseStroke).build(), null, null)
                 }
             }
         }
