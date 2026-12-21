@@ -1,5 +1,6 @@
 package io.github.d3tal.luxin.dialogskip
 
+import android.view.Surface
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetrics
 import io.github.d3tal.luxin.dialogskip.macro.DefaultPresets
 import io.github.d3tal.luxin.dialogskip.macro.DefaultSectors
@@ -7,6 +8,7 @@ import io.github.d3tal.luxin.dialogskip.macro.MacroGesturePlanner
 import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.RecordedTouchParser
 import io.github.d3tal.luxin.dialogskip.macro.SectorGroup
 import io.github.d3tal.luxin.dialogskip.macro.SectorStore
 import io.github.d3tal.luxin.dialogskip.macro.StepType
@@ -559,6 +561,107 @@ class DialogSkipEngineTest {
         )
         assertNotNull("Expected thumb match at top", matchTop)
         assertTrue("Top thumb should be marked alreadyAtMax", matchTop!!.alreadyAtMax)
+    }
+
+    @Test
+    fun geteventTouchParserPicksTouchscreenMapsRotationAndCompilesMultiTouchWalk() {
+        val sampleLp = """
+            add device 1: /dev/input/event2
+              name:     "sec_e-pen"
+              events:
+                ABS (0003): ABS_MT_POSITION_X : value 0, min 0, max 10800, fuzz 0, flat 0, resolution 0
+                            ABS_MT_POSITION_Y : value 0, min 0, max 23400, fuzz 0, flat 0, resolution 0
+              input props:
+                INPUT_PROP_DIRECT
+            add device 2: /dev/input/event4
+              name:     "sec_touchscreen"
+              events:
+                ABS (0003): ABS_MT_POSITION_X : value 0, min 0, max 4095, fuzz 0, flat 0, resolution 0
+                            ABS_MT_POSITION_Y : value 0, min 0, max 4095, fuzz 0, flat 0, resolution 0
+              input props:
+                INPUT_PROP_DIRECT
+        """.trimIndent()
+
+        val dev = RecordedTouchParser.pickBestTouchDevice(sampleLp)
+        assertNotNull(dev)
+        assertEquals("/dev/input/event4", dev!!.path)
+        assertEquals(4095, dev.maxX)
+        assertEquals(4095, dev.maxY)
+
+        // Verify landscape ROTATION_90 mapping: top-right portrait (rawX=4095, rawY=0) -> top-left landscape (0.02, 0.02)
+        val (lx, ly) = RecordedTouchParser.mapRawToScreenPercent(4095, 0, 0, 4095, 0, 4095, Surface.ROTATION_90)
+        assertEquals(0.02f, lx, 0.005f)
+        assertEquals(0.02f, ly, 0.005f)
+
+        // Feed live MT Protocol B stream:
+        // Slot 0: Joystick swipe up & hold for 2.5s (10.000s -> 12.620s)
+        // Slot 1: Simultaneous Jump tap at 11.500s -> 11.560s (offset +1500ms)
+        // Slot 0: Next simple tap at 13.420s -> 13.470s (pause 800ms)
+        // Slot 0: Trailing tap on top-center Stop pill at 14.000s (must be ignored!)
+        val asm = RecordedTouchParser.LiveTouchAssembler(
+            minX = 0,
+            maxX = 1000,
+            minY = 0,
+            maxY = 1000,
+            rotationProvider = { Surface.ROTATION_0 },
+        )
+        val lines = listOf(
+            // Walk start (150, 770) -> (150, 640) in 120ms, hold until 12.620s
+            "[   10.000000] EV_ABS       ABS_MT_SLOT          00000000",
+            "[   10.000000] EV_ABS       ABS_MT_TRACKING_ID   00000001",
+            "[   10.000000] EV_ABS       ABS_MT_POSITION_X    00000096", // 150
+            "[   10.000000] EV_ABS       ABS_MT_POSITION_Y    00000302", // 770
+            "[   10.000000] EV_SYN       SYN_REPORT           00000000",
+            "[   10.120000] EV_ABS       ABS_MT_POSITION_Y    00000280", // 640
+            "[   10.120000] EV_SYN       SYN_REPORT           00000000",
+            // Concurrent Jump tap on slot 1 at (895, 675)
+            "[   11.500000] EV_ABS       ABS_MT_SLOT          00000001",
+            "[   11.500000] EV_ABS       ABS_MT_TRACKING_ID   00000002",
+            "[   11.500000] EV_ABS       ABS_MT_POSITION_X    0000037f", // 895
+            "[   11.500000] EV_ABS       ABS_MT_POSITION_Y    000002a3", // 675
+            "[   11.500000] EV_SYN       SYN_REPORT           00000000",
+            "[   11.560000] EV_ABS       ABS_MT_TRACKING_ID   ffffffff",
+            "[   11.560000] EV_SYN       SYN_REPORT           00000000",
+            // Lift walk finger on slot 0 at 12.620s
+            "[   12.620000] EV_ABS       ABS_MT_SLOT          00000000",
+            "[   12.620000] EV_ABS       ABS_MT_TRACKING_ID   ffffffff",
+            "[   12.620000] EV_SYN       SYN_REPORT           00000000",
+            // Tap interact at (660, 515) after 800ms pause
+            "[   13.420000] EV_ABS       ABS_MT_TRACKING_ID   00000003",
+            "[   13.420000] EV_ABS       ABS_MT_POSITION_X    00000294", // 660
+            "[   13.420000] EV_ABS       ABS_MT_POSITION_Y    00000203", // 515
+            "[   13.420000] EV_SYN       SYN_REPORT           00000000",
+            "[   13.470000] EV_ABS       ABS_MT_TRACKING_ID   ffffffff",
+            "[   13.470000] EV_SYN       SYN_REPORT           00000000",
+            // Trailing Stop-pill tap at top center (500, 50) -> must be stripped
+            "[   14.000000] EV_ABS       ABS_MT_TRACKING_ID   00000004",
+            "[   14.000000] EV_ABS       ABS_MT_POSITION_X    000001f4", // 500
+            "[   14.000000] EV_ABS       ABS_MT_POSITION_Y    00000032", // 50
+            "[   14.000000] EV_SYN       SYN_REPORT           00000000",
+            "[   14.050000] EV_ABS       ABS_MT_TRACKING_ID   ffffffff",
+            "[   14.050000] EV_SYN       SYN_REPORT           00000000",
+        )
+        lines.forEach { asm.feedLine(it) }
+
+        val steps = asm.finishAndCompile(ignoreTopControlZone = true)
+        assertEquals("Stop pill tap should be stripped leaving 2 steps", 2, steps.size)
+
+        val walk = steps[0]
+        assertEquals(StepType.SWIPE, walk.type)
+        assertEquals(0.150f, walk.x1, 0.01f)
+        assertEquals(0.770f, walk.y1, 0.01f)
+        assertEquals(0.640f, walk.y2, 0.01f)
+        assertEquals(120, walk.durationMs)
+        assertEquals(2500, walk.holdEndMs)
+        assertEquals(800, walk.delayAfterMs)
+        assertEquals(1, walk.overlayTaps.size)
+        assertEquals(1500, walk.overlayTaps.first().atMs)
+        assertEquals(0.895f, walk.overlayTaps.first().x, 0.01f)
+
+        val interact = steps[1]
+        assertEquals(StepType.TAP, interact.type)
+        assertEquals(0.660f, interact.x1, 0.01f)
+        assertEquals(0.515f, interact.y1, 0.01f)
     }
 
     private fun drawInvertedChevron(

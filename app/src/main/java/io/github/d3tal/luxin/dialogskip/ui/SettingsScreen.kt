@@ -55,6 +55,7 @@ import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.macro.ScreenSector
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
+import io.github.d3tal.luxin.dialogskip.shizuku.ShizukuRecorderController.ShizukuStatus
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -88,6 +89,7 @@ fun SettingsScreen(
     selectedPresetId: String?,
     sectors: List<ScreenSector>,
     macroProgress: MacroProgress?,
+    shizukuStatus: ShizukuStatus,
     onOpenA11ySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onStartOverlay: () -> Unit,
@@ -96,6 +98,9 @@ fun SettingsScreen(
     onStopPreset: () -> Unit,
     onLaunchStepPicker: (presetId: String, isSwipe: Boolean) -> Unit,
     onLaunchSectorMarkup: () -> Unit,
+    onLaunchInGameSteps: () -> Unit,
+    onStartLiveRecord: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
     onAutoAdaptSectors: () -> Unit,
     onCopyPresetJson: (MacroPreset) -> Unit,
     onImportPresetJson: () -> Unit,
@@ -158,10 +163,14 @@ fun SettingsScreen(
                         a11yConnected = a11yConnected,
                         overlayPermGranted = overlayPermGranted,
                         macroProgress = macroProgress,
+                        shizukuStatus = shizukuStatus,
                         onRunPreset = onRunPreset,
                         onStopPreset = onStopPreset,
                         onLaunchStepPicker = onLaunchStepPicker,
                         onLaunchSectorMarkup = onLaunchSectorMarkup,
+                        onLaunchInGameSteps = onLaunchInGameSteps,
+                        onStartLiveRecord = onStartLiveRecord,
+                        onRequestShizukuPermission = onRequestShizukuPermission,
                         onAutoAdaptSectors = onAutoAdaptSectors,
                         onCopyPresetJson = onCopyPresetJson,
                         onImportPresetJson = onImportPresetJson,

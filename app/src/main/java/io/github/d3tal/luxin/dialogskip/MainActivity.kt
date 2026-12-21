@@ -27,6 +27,7 @@ import io.github.d3tal.luxin.dialogskip.macro.SectorStore
 import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
+import io.github.d3tal.luxin.dialogskip.shizuku.ShizukuRecorderController
 import io.github.d3tal.luxin.dialogskip.ui.SettingsScreen
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
         prefs = ModulePrefs(this)
         SectorStore.ensureLoaded(this)
         MacroStore.ensureLoaded(this)
+        ShizukuRecorderController.init(this)
 
         if (intent?.getBooleanExtra(EXTRA_OPEN_PRESETS_TAB, false) == true) {
             requestedTab = 1
@@ -82,6 +84,7 @@ class MainActivity : ComponentActivity() {
             val selectedPresetId by MacroStore.selectedPresetId.collectAsState()
             val sectors by SectorStore.sectors.collectAsState()
             val macroProgress by DialogSkipAccessibilityService.macroProgress.collectAsState()
+            val shizukuStatus by ShizukuRecorderController.status.collectAsState()
 
             SettingsScreen(
                 prefs = prefs,
@@ -96,6 +99,7 @@ class MainActivity : ComponentActivity() {
                 selectedPresetId = selectedPresetId,
                 sectors = sectors,
                 macroProgress = macroProgress,
+                shizukuStatus = shizukuStatus,
                 onOpenA11ySettings = { openAccessibilitySettings() },
                 onOpenOverlaySettings = { openOverlaySettings() },
                 onStartOverlay = {
@@ -110,6 +114,13 @@ class MainActivity : ComponentActivity() {
                 onStopPreset = { DialogSkipAccessibilityService.instance?.stopMacro("app_stop") },
                 onLaunchStepPicker = { presetId, isSwipe -> launchVisualStepPicker(presetId, isSwipe) },
                 onLaunchSectorMarkup = { launchSectorMarkup() },
+                onLaunchInGameSteps = { launchInGameSteps() },
+                onStartLiveRecord = { launchLiveRecord() },
+                onRequestShizukuPermission = {
+                    if (!ShizukuRecorderController.requestPermission()) {
+                        Toast.makeText(this, "Сначала запустите приложение Shizuku", Toast.LENGTH_LONG).show()
+                    }
+                },
                 onAutoAdaptSectors = {
                     val metrics = ScreenMetricsHelper.getScreenMetrics(this)
                     SectorStore.autoAdaptForScreen(metrics, group = null)
@@ -132,6 +143,7 @@ class MainActivity : ComponentActivity() {
         isForeground.set(true)
         a11yEnabledInSystem = LogExporter.isAccessibilityEnabledInSystem(this)
         overlayPerm = Settings.canDrawOverlays(this)
+        ShizukuRecorderController.refreshStatus()
     }
 
     override fun onPause() {
@@ -191,6 +203,24 @@ class MainActivity : ComponentActivity() {
             return
         }
         OverlayService.startSectorMarkup(this, SectorGroup.HUD)
+        moveTaskToBack(true)
+    }
+
+    private fun launchInGameSteps() {
+        if (!Settings.canDrawOverlays(this)) {
+            openOverlaySettings()
+            return
+        }
+        OverlayService.startInGameSteps(this)
+        moveTaskToBack(true)
+    }
+
+    private fun launchLiveRecord() {
+        if (!Settings.canDrawOverlays(this)) {
+            openOverlaySettings()
+            return
+        }
+        OverlayService.startLiveRecording(this)
         moveTaskToBack(true)
     }
 

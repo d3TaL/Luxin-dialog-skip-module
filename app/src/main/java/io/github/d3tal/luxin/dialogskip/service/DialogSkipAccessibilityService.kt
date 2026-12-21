@@ -322,11 +322,12 @@ class DialogSkipAccessibilityService : AccessibilityService() {
     // Preset / Macro sequence runner (TAP, HOLD, SWIPE, SWIPE+HOLD, WAIT)
     // ------------------------------------------------------------------
 
-    fun startMacro(preset: MacroPreset) {
+    fun startMacro(preset: MacroPreset, startStepIndex: Int = 0) {
         if (preset.steps.isEmpty()) {
             DiagnosticLogStore.warn("MACRO", "Cannot start empty preset '${preset.name}'")
             return
         }
+        val safeStart = startStepIndex.coerceIn(0, preset.steps.lastIndex)
         val caps = serviceInfo?.capabilities ?: 0
         if ((caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) == 0) {
             DiagnosticLogStore.error("MACRO", "Missing CAPABILITY_CAN_PERFORM_GESTURES for preset '${preset.name}'")
@@ -347,7 +348,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         _engineState.value = EngineState.MACRO_RUNNING
         DiagnosticLogStore.log(
             "MACRO",
-            "Start preset '${preset.name}' (${preset.steps.size} steps, runs=${if (preset.repeatRuns == 0) "inf" else preset.repeatRuns})",
+            "Start preset '${preset.name}' from step ${safeStart + 1}/${preset.steps.size} (runs=${if (preset.repeatRuns == 0) "inf" else preset.repeatRuns})",
         )
 
         macroJob = scope.launch {
@@ -357,7 +358,9 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 var runIdx = 0
                 while (isActive && (preset.repeatRuns == 0 || runIdx < preset.repeatRuns)) {
                     runIdx++
-                    for ((index, step) in preset.steps.withIndex()) {
+                    val firstIdx = if (runIdx == 1) safeStart else 0
+                    for (index in firstIdx until preset.steps.size) {
+                        val step = preset.steps[index]
                         if (!isActive) break
                         // Pause safely if user opens our settings UI mid-macro
                         var pausedForUi = false
@@ -381,7 +384,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                             runIndex = runIdx,
                             totalRuns = preset.repeatRuns,
                         )
-                        executeMacroStep(step, index + 1, preset.steps.size)
+                        executeMacroStep(step, index + 1, preset.steps.size, applyTrailingDelay = true)
                     }
                 }
                 DiagnosticLogStore.log("MACRO", "Preset '${preset.name}' completed cleanly")
@@ -391,6 +394,55 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     _engineState.value = EngineState.OFF
                 }
                 DiagnosticLogStore.log("MACRO", "Preset '${preset.name}' stopped")
+            }
+        }
+    }
+
+    /**
+     * Executes ONLY a single step right now in the live game (without waiting for its trailing
+     * delayAfterMs) so the user can test and calibrate individual taps, zooms, or joystick walks.
+     */
+    fun testSingleStep(preset: MacroPreset, stepIndex: Int, onFinished: () -> Unit = {}) {
+        val step = preset.steps.getOrNull(stepIndex) ?: return
+        val caps = serviceInfo?.capabilities ?: 0
+        if ((caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) == 0) {
+            DiagnosticLogStore.error("MACRO", "Missing CAPABILITY_CAN_PERFORM_GESTURES for step test")
+            onFinished()
+            return
+        }
+
+        stopMacro("single_step_test")
+        stopDialogueWatcher("single_step_test")
+        stopClickLoop("single_step_test")
+        _dialogueDetected.value = false
+        _matchSource.value = DialogueHudDetector.MatchSource.NONE
+        _autoTapTarget.value = null
+        if (enabled.getAndSet(false)) {
+            scope.launch { prefs.setEnabled(false) }
+        }
+
+        _engineState.value = EngineState.MACRO_RUNNING
+        DiagnosticLogStore.log("MACRO", "Test single step ${stepIndex + 1}/${preset.steps.size}: ${step.label}")
+
+        macroJob = scope.launch {
+            try {
+                delay(280L)
+                _macroProgress.value = MacroProgress(
+                    presetId = preset.id,
+                    presetName = preset.name,
+                    stepIndex = stepIndex + 1,
+                    totalSteps = preset.steps.size,
+                    stepLabel = step.label.ifBlank { step.type.name },
+                    runIndex = 1,
+                    totalRuns = 1,
+                )
+                executeMacroStep(step, stepIndex + 1, preset.steps.size, applyTrailingDelay = false)
+            } finally {
+                _macroProgress.value = null
+                if (_engineState.value == EngineState.MACRO_RUNNING) {
+                    _engineState.value = EngineState.OFF
+                }
+                onFinished()
             }
         }
     }
@@ -408,7 +460,12 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun executeMacroStep(rawStep: MacroStep, stepNumber: Int, totalSteps: Int) {
+    private suspend fun executeMacroStep(
+        rawStep: MacroStep,
+        stepNumber: Int,
+        totalSteps: Int,
+        applyTrailingDelay: Boolean = true,
+    ) {
         val linkedSector = rawStep.sectorId?.let { SectorStore.getSector(it) }
         val step = rawStep.resolveWithSectors { SectorStore.getSector(it) }
         val repeats = step.repeatCount.coerceIn(1, 50)
@@ -523,7 +580,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            if (step.delayAfterMs > 0) {
+            if (step.delayAfterMs > 0 && (applyTrailingDelay || rep < repeats)) {
                 delay(step.delayAfterMs.toLong())
             }
         }

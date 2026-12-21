@@ -129,14 +129,73 @@ object MacroStore {
     }
 
     fun appendStep(presetId: String, step: MacroStep) {
+        appendSteps(presetId, listOf(step))
+    }
+
+    fun appendSteps(presetId: String, steps: List<MacroStep>) {
+        if (steps.isEmpty()) return
         synchronized(lock) {
             val current = _presets.value.toMutableList()
             val idx = current.indexOfFirst { it.id == presetId }
             if (idx >= 0) {
                 val p = current[idx]
-                current[idx] = p.copy(steps = p.steps + step)
+                current[idx] = p.copy(steps = p.steps + steps)
                 _presets.value = current
                 persistLocked()
+            }
+        }
+    }
+
+    fun replaceStepAt(presetId: String, stepIndex: Int, replacementSteps: List<MacroStep>) {
+        if (replacementSteps.isEmpty()) return
+        synchronized(lock) {
+            val current = _presets.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == presetId }
+            if (idx >= 0) {
+                val p = current[idx]
+                if (stepIndex in p.steps.indices) {
+                    val nextSteps = ArrayList<MacroStep>(p.steps.size - 1 + replacementSteps.size)
+                    nextSteps.addAll(p.steps.subList(0, stepIndex))
+                    nextSteps.addAll(replacementSteps)
+                    nextSteps.addAll(p.steps.subList(stepIndex + 1, p.steps.size))
+                    current[idx] = p.copy(steps = nextSteps)
+                    _presets.value = current
+                    persistLocked()
+                }
+            }
+        }
+    }
+
+    fun updateStepAt(presetId: String, stepIndex: Int, transform: (MacroStep) -> MacroStep) {
+        synchronized(lock) {
+            val current = _presets.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == presetId }
+            if (idx >= 0) {
+                val p = current[idx]
+                if (stepIndex in p.steps.indices) {
+                    val list = p.steps.toMutableList()
+                    list[stepIndex] = transform(list[stepIndex])
+                    current[idx] = p.copy(steps = list)
+                    _presets.value = current
+                    persistLocked()
+                }
+            }
+        }
+    }
+
+    fun deleteStepAt(presetId: String, stepIndex: Int) {
+        synchronized(lock) {
+            val current = _presets.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == presetId }
+            if (idx >= 0) {
+                val p = current[idx]
+                if (stepIndex in p.steps.indices) {
+                    val list = p.steps.toMutableList()
+                    list.removeAt(stepIndex)
+                    current[idx] = p.copy(steps = list)
+                    _presets.value = current
+                    persistLocked()
+                }
             }
         }
     }

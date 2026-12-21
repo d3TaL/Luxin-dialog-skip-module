@@ -24,6 +24,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -58,10 +59,13 @@ import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
+import io.github.d3tal.luxin.dialogskip.shizuku.ShizukuRecorderController
+import io.github.d3tal.luxin.dialogskip.shizuku.ShizukuRecorderController.ShizukuStatus
 import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
 import io.github.d3tal.luxin.dialogskip.vision.ScreenSectorDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -69,8 +73,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -101,6 +107,8 @@ class OverlayService : Service() {
         const val ACTION_TOGGLE_ENABLED = "io.github.d3tal.luxin.dialogskip.TOGGLE_ENABLED"
         const val ACTION_OPEN_STEP_PICKER = "io.github.d3tal.luxin.dialogskip.OPEN_STEP_PICKER"
         const val ACTION_OPEN_SECTOR_MARKUP = "io.github.d3tal.luxin.dialogskip.OPEN_SECTOR_MARKUP"
+        const val ACTION_OPEN_IN_GAME_STEPS = "io.github.d3tal.luxin.dialogskip.OPEN_IN_GAME_STEPS"
+        const val ACTION_START_LIVE_RECORD = "io.github.d3tal.luxin.dialogskip.START_LIVE_RECORD"
         const val EXTRA_PICKER_PRESET_ID = "picker_preset_id"
         const val EXTRA_PICKER_IS_SWIPE = "picker_is_swipe"
         const val EXTRA_MARKUP_GROUP = "markup_group"
@@ -142,6 +150,26 @@ class OverlayService : Service() {
             val i = Intent(context, OverlayService::class.java)
                 .setAction(ACTION_OPEN_SECTOR_MARKUP)
                 .putExtra(EXTRA_MARKUP_GROUP, group.name)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(i)
+            } else {
+                context.startService(i)
+            }
+        }
+
+        fun startInGameSteps(context: Context) {
+            val i = Intent(context, OverlayService::class.java)
+                .setAction(ACTION_OPEN_IN_GAME_STEPS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(i)
+            } else {
+                context.startService(i)
+            }
+        }
+
+        fun startLiveRecording(context: Context) {
+            val i = Intent(context, OverlayService::class.java)
+                .setAction(ACTION_START_LIVE_RECORD)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(i)
             } else {
@@ -209,6 +237,17 @@ class OverlayService : Service() {
     private var stepPickerPresetId: String? = null
     private var stepPickerIsSwipe: Boolean = false
 
+    private sealed class RecordTarget {
+        data object NewPreset : RecordTarget()
+        data class AppendToPreset(val presetId: String) : RecordTarget()
+        data class ReplaceStep(
+            val presetId: String,
+            val stepIndex: Int,
+            val originalLabel: String,
+            val originalDelayAfterMs: Int,
+        ) : RecordTarget()
+    }
+
     // Interactive in-game Sector Markup overlay (draggable UI zones + auto-calibration)
     private var sectorMarkupView: SectorMarkupOverlayView? = null
     private var sectorMarkupBar: View? = null
@@ -216,6 +255,17 @@ class OverlayService : Service() {
     private var sectorMarkupGroup: SectorGroup = SectorGroup.HUD
     private var sectorMarkupGroupButtons: Map<SectorGroup, TextView> = emptyMap()
     private var sectorAutoBusy: Boolean = false
+
+    // In-game Step Tester & Editor overlay + Shizuku Live Recording pill
+    private var stepsPanelView: View? = null
+    private var stepsListContainer: LinearLayout? = null
+    private var stepsHeaderTitle: TextView? = null
+    private var stepsShizukuBadge: TextView? = null
+    private var liveRecordPillView: View? = null
+    private var liveRecordLabel: TextView? = null
+    private var liveRecordTimerJob: Job? = null
+    private var activeRecordTarget: RecordTarget? = null
+    private var shizukuStatus: ShizukuStatus = ShizukuStatus.UNAVAILABLE
 
     // Settings panel
     private var panelView: View? = null
@@ -239,6 +289,7 @@ class OverlayService : Service() {
         prefs = ModulePrefs(this)
         SectorStore.ensureLoaded(this)
         MacroStore.ensureLoaded(this)
+        ShizukuRecorderController.init(this)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         displayManager = getSystemService(DisplayManager::class.java)
         displayManager?.registerDisplayListener(displayListener, mainHandler)
@@ -309,6 +360,7 @@ class OverlayService : Service() {
             MacroStore.presets.collectLatest { list ->
                 presets = list
                 rebuildPresetListInPanel()
+                rebuildInGameStepsList()
                 updatePanelUi()
             }
         }
@@ -316,6 +368,7 @@ class OverlayService : Service() {
             MacroStore.selectedPresetId.collectLatest { id ->
                 selectedPresetId = id
                 rebuildPresetListInPanel()
+                rebuildInGameStepsList()
                 updatePanelUi()
             }
         }
@@ -323,6 +376,13 @@ class OverlayService : Service() {
             SectorStore.sectors.collectLatest { list ->
                 sectors = list
                 sectorMarkupView?.setSectors(list.filter { it.group == sectorMarkupGroup })
+            }
+        }
+        scope.launch {
+            ShizukuRecorderController.status.collectLatest { st ->
+                shizukuStatus = st
+                updateDotUi()
+                updateStepsPanelShizukuBadge()
             }
         }
     }
@@ -360,6 +420,14 @@ class OverlayService : Service() {
                     .getOrDefault(SectorGroup.HUD)
                 openSectorMarkup(group)
             }
+            ACTION_OPEN_IN_GAME_STEPS -> {
+                showDotOverlay()
+                showInGameStepsPanel()
+            }
+            ACTION_START_LIVE_RECORD -> {
+                showDotOverlay()
+                startShizukuLiveRecord(RecordTarget.NewPreset)
+            }
             ACTION_SHOW, null -> {
                 showDotOverlay()
             }
@@ -375,6 +443,7 @@ class OverlayService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         displayManager?.unregisterDisplayListener(displayListener)
+        ShizukuRecorderController.cancelRecording()
         removeAllOverlayViews()
         isSettingsPanelOpen.set(false)
         isTargetEditMode.set(false)
@@ -460,6 +529,7 @@ class OverlayService : Service() {
             return
         }
         hideSettingsPanel()
+        hideInGameStepsPanel()
         if (isTargetEditMode.get()) setTargetEditMode(false)
         closeVisualStepPicker()
         closeSectorMarkup()
@@ -562,6 +632,10 @@ class OverlayService : Service() {
         val dot = dotView ?: return
         val radius = dp(17).toFloat()
         when {
+            shizukuStatus == ShizukuStatus.RECORDING -> {
+                dot.text = "●"
+                dot.background = roundedRect(colorRed, radius, Color.WHITE, dp(2))
+            }
             !a11yConnected -> {
                 dot.text = "!"
                 dot.background = roundedRect(colorRed, radius, colorBorder, dp(1))
@@ -620,6 +694,7 @@ class OverlayService : Service() {
                     if (isTargetEditMode.get()) setTargetEditMode(false)
                     closeVisualStepPicker()
                     closeSectorMarkup()
+                    hideInGameStepsPanel()
                     if (isSettingsPanelOpen.get()) hideSettingsPanel() else showSettingsPanel()
                 }
             }
@@ -661,7 +736,9 @@ class OverlayService : Service() {
                         mainHandler.removeCallbacks(longPressRunnable)
                         if (!dragged && !longPressed) {
                             when {
+                                shizukuStatus == ShizukuStatus.RECORDING -> finishShizukuLiveRecord(save = true)
                                 engineState == EngineState.MACRO_RUNNING -> stopRunningPresetFromOverlay()
+                                stepsPanelView != null -> hideInGameStepsPanel()
                                 isSettingsPanelOpen.get() -> hideSettingsPanel()
                                 else -> {
                                     if (isTargetEditMode.get()) setTargetEditMode(false)
@@ -1551,6 +1628,28 @@ class OverlayService : Service() {
         )
         quickAddCard.addView(addRow)
         quickAddCard.addView(
+            makeActionButton("✎ Шаги и тест в игре", colorPurple, Color.WHITE) {
+                hideSettingsPanel()
+                showInGameStepsPanel()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            },
+        )
+        quickAddCard.addView(
+            makeActionButton("● Живая запись (Shizuku)", colorRed, Color.WHITE) {
+                hideSettingsPanel()
+                startShizukuLiveRecord(RecordTarget.NewPreset)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            },
+        )
+        quickAddCard.addView(
             makeActionButton("⊞ Разметка секторов в игре", colorGold, colorOnGold) {
                 openSectorMarkup(SectorGroup.HUD)
             }.apply {
@@ -1684,7 +1783,512 @@ class OverlayService : Service() {
         panelParams = null
         panelControls = null
         activeSeekBars = 0
-        isSettingsPanelOpen.set(false)
+        if (stepsPanelView == null) {
+            isSettingsPanelOpen.set(false)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 4b. In-Game Step Tester, Quick Editor & Shizuku Live Touch Recorder
+    // ------------------------------------------------------------------
+
+    private fun showInGameStepsPanel() {
+        if (!Settings.canDrawOverlays(this)) return
+        hideSettingsPanel()
+        closeVisualStepPicker()
+        closeSectorMarkup()
+        hideInGameStepsPanel()
+
+        val screen = ScreenMetricsHelper.getScreenMetrics(this)
+        val panelWidth = min(dp(344), (screen.width * 0.92f).toInt())
+        val maxScrollHeight = (screen.height * 0.72f).toInt().coerceAtLeast(dp(180))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedRect(colorBg, dp(16).toFloat(), colorBorder, dp(1))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        // Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(this).apply {
+            setTextColor(colorGold)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val shizukuBadge = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            setOnClickListener {
+                val st = ShizukuRecorderController.refreshStatus()
+                when (st) {
+                    ShizukuStatus.NO_PERMISSION -> {
+                        ShizukuRecorderController.requestPermission()
+                        Toast.makeText(this@OverlayService, "Подтвердите доступ в окне Shizuku", Toast.LENGTH_SHORT).show()
+                    }
+                    ShizukuStatus.UNAVAILABLE -> {
+                        Toast.makeText(this@OverlayService, "Запустите Shizuku для живой записи пальцем", Toast.LENGTH_LONG).show()
+                    }
+                    else -> {
+                        Toast.makeText(this@OverlayService, "Shizuku готов — жмите «●» на шаге для живой записи", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(colorTextPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(dp(10), dp(2), dp(4), dp(2))
+            setOnClickListener { hideInGameStepsPanel() }
+        }
+        header.addView(titleTv)
+        header.addView(shizukuBadge)
+        header.addView(closeBtn)
+        root.addView(header)
+
+        // Top recording actions
+        val topActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8); bottomMargin = dp(6) }
+        }
+        topActions.addView(
+            makeActionButton("● Записать новый", colorRed, Color.WHITE) {
+                startShizukuLiveRecord(RecordTarget.NewPreset)
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        topActions.addView(
+            makeActionButton("+ Записать шаг", colorPurple, Color.WHITE) {
+                val presetId = MacroStore.getSelectedPreset()?.id
+                if (presetId != null) {
+                    startShizukuLiveRecord(RecordTarget.AppendToPreset(presetId))
+                } else {
+                    startShizukuLiveRecord(RecordTarget.NewPreset)
+                }
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(6)
+                }
+            },
+        )
+        root.addView(topActions)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(listContainer)
+
+        val bounded = object : FrameLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxHSpec = MeasureSpec.makeMeasureSpec(maxScrollHeight, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, maxHSpec)
+            }
+        }
+        bounded.addView(scroll)
+        root.addView(bounded)
+
+        val lp = createOverlayLayoutParams(
+            width = panelWidth,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            touchable = true,
+        ).apply { gravity = Gravity.CENTER }
+
+        stepsPanelView = root
+        stepsListContainer = listContainer
+        stepsHeaderTitle = titleTv
+        stepsShizukuBadge = shizukuBadge
+        isSettingsPanelOpen.set(true)
+
+        safeAddView(root, lp)
+        ShizukuRecorderController.refreshStatus()
+        updateStepsPanelShizukuBadge()
+        rebuildInGameStepsList()
+    }
+
+    private fun updateStepsPanelShizukuBadge() {
+        val badge = stepsShizukuBadge ?: return
+        when (shizukuStatus) {
+            ShizukuStatus.READY -> {
+                badge.text = "Shizuku ✓"
+                badge.background = roundedRect(colorGreen, dp(8).toFloat())
+                badge.setTextColor(Color.WHITE)
+            }
+            ShizukuStatus.RECORDING -> {
+                badge.text = "● Запись"
+                badge.background = roundedRect(colorRed, dp(8).toFloat())
+                badge.setTextColor(Color.WHITE)
+            }
+            ShizukuStatus.NO_PERMISSION -> {
+                badge.text = "Shizuku ?"
+                badge.background = roundedRect(colorAmber, dp(8).toFloat())
+                badge.setTextColor(Color.WHITE)
+            }
+            else -> {
+                badge.text = "Нет Shizuku"
+                badge.background = roundedRect(colorNeutral, dp(8).toFloat())
+                badge.setTextColor(colorTextSecondary)
+            }
+        }
+    }
+
+    private fun rebuildInGameStepsList() {
+        val container = stepsListContainer ?: return
+        val preset = MacroStore.getSelectedPreset()
+        stepsHeaderTitle?.text = if (preset != null) "${preset.name} (${preset.steps.size})" else "Нет пресета"
+        container.removeAllViews()
+
+        if (preset == null || preset.steps.isEmpty()) {
+            container.addView(makeSmallHint("Шагов нет — нажмите «● Записать новый» или «+ Записать шаг»."))
+            return
+        }
+
+        preset.steps.forEachIndexed { idx, step ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedRect(colorCard, dp(10).toFloat())
+                setPadding(dp(9), dp(7), dp(9), dp(7))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(6) }
+            }
+
+            val title = TextView(this).apply {
+                text = "${idx + 1}. ${step.label.ifBlank { step.type.name }}"
+                setTextColor(colorTextPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val secName = step.sectorId?.let { SectorStore.getSector(it)?.name }
+            val infoStr = buildString {
+                when (step.type) {
+                    StepType.TAP -> append("Тап")
+                    StepType.HOLD -> append("Удерж. ${step.durationMs} мс")
+                    StepType.PINCH -> append("Зум ×${step.repeatCount}")
+                    StepType.WAIT -> append("Пауза ${step.durationMs} мс")
+                    StepType.SWIPE -> {
+                        if (step.extraSegments.isNotEmpty() || step.holdEndMs > 0) {
+                            append("Ходьба ${step.totalGestureDurationMs()} мс")
+                        } else {
+                            append("Свайп ${step.durationMs} мс")
+                        }
+                        if (step.overlayTaps.isNotEmpty()) append(" (+${step.overlayTaps.size})")
+                    }
+                }
+                if (secName != null) append(" · [$secName]")
+                if (step.type != StepType.WAIT) append(" · пауза ${step.delayAfterMs} мс")
+            }
+            val sub = TextView(this).apply {
+                text = infoStr
+                setTextColor(colorTextSecondary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            }
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            }
+
+            fun miniBtn(txt: String, bg: Int, fg: Int, weight: Float = 0f, onClick: () -> Unit): TextView =
+                TextView(this).apply {
+                    text = txt
+                    setTextColor(fg)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setPadding(dp(7), dp(5), dp(7), dp(5))
+                    background = roundedRect(bg, dp(7).toFloat())
+                    layoutParams = if (weight > 0f) {
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight).apply {
+                            marginEnd = dp(4)
+                        }
+                    } else {
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = dp(4) }
+                    }
+                    setOnClickListener { onClick() }
+                }
+
+            // 1. Test ONLY this step live in-game, then bring panel back!
+            btnRow.addView(
+                miniBtn("▶ Тест", colorGreen, Color.WHITE, weight = 1f) {
+                    val svc = DialogSkipAccessibilityService.instance
+                    if (svc == null) {
+                        Toast.makeText(this, "Включите «Luxin Tap» в Спец. возможностях", Toast.LENGTH_LONG).show()
+                        return@miniBtn
+                    }
+                    hideInGameStepsPanel()
+                    Toast.makeText(this, "Тест шага ${idx + 1}: ${step.label}", Toast.LENGTH_SHORT).show()
+                    svc.testSingleStep(preset, idx) {
+                        scope.launch {
+                            delay(450L)
+                            if (!_isOverlayHidden.value && liveRecordPillView == null) {
+                                showInGameStepsPanel()
+                            }
+                        }
+                    }
+                },
+            )
+            // 2. Run preset from this step onward
+            btnRow.addView(
+                miniBtn("▶▶", colorPurple, Color.WHITE) {
+                    val svc = DialogSkipAccessibilityService.instance ?: return@miniBtn
+                    hideInGameStepsPanel()
+                    Toast.makeText(this, "Запуск с шага ${idx + 1}", Toast.LENGTH_SHORT).show()
+                    svc.startMacro(preset, startStepIndex = idx)
+                },
+            )
+            // 3. Re-record THIS step with your real finger via Shizuku!
+            btnRow.addView(
+                miniBtn("● Зап.", colorRed, Color.WHITE, weight = 1f) {
+                    startShizukuLiveRecord(
+                        RecordTarget.ReplaceStep(
+                            presetId = preset.id,
+                            stepIndex = idx,
+                            originalLabel = step.label,
+                            originalDelayAfterMs = step.delayAfterMs,
+                        ),
+                    )
+                },
+            )
+            // 4. Quick inline timing adjust (-200 / +200 ms)
+            val adjustsHold = (step.type == StepType.SWIPE && step.holdEndMs > 0) ||
+                step.type == StepType.HOLD || step.type == StepType.WAIT
+            btnRow.addView(
+                miniBtn("−200", colorNeutral, colorTextPrimary) {
+                    tweakStepTiming(preset.id, idx, deltaMs = -200, adjustHold = adjustsHold)
+                },
+            )
+            btnRow.addView(
+                miniBtn("+200", colorNeutral, colorTextPrimary) {
+                    tweakStepTiming(preset.id, idx, deltaMs = +200, adjustHold = adjustsHold)
+                },
+            )
+            // 5. Delete step
+            btnRow.addView(
+                miniBtn("✕", Color.parseColor("#FF3B2022"), Color.parseColor("#FFFFCDD2")) {
+                    MacroStore.deleteStepAt(preset.id, idx)
+                }.apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+                },
+            )
+
+            card.addView(title)
+            card.addView(sub)
+            card.addView(btnRow)
+            container.addView(card)
+        }
+    }
+
+    private fun tweakStepTiming(presetId: String, stepIndex: Int, deltaMs: Int, adjustHold: Boolean) {
+        MacroStore.updateStepAt(presetId, stepIndex) { st ->
+            when {
+                st.type == StepType.WAIT || st.type == StepType.HOLD ->
+                    st.copy(durationMs = (st.durationMs + deltaMs).coerceIn(100, 30_000))
+                st.type == StepType.SWIPE && adjustHold ->
+                    st.copy(holdEndMs = (st.holdEndMs + deltaMs).coerceIn(0, 30_000))
+                else ->
+                    st.copy(delayAfterMs = (st.delayAfterMs + deltaMs).coerceIn(50, 20_000))
+            }
+        }
+        val kind = if (adjustHold) "Длительность" else "Пауза"
+        val sign = if (deltaMs > 0) "+$deltaMs" else "$deltaMs"
+        Toast.makeText(this, "$kind: $sign мс", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun hideInGameStepsPanel() {
+        stepsPanelView?.let { safeRemoveView(it) }
+        stepsPanelView = null
+        stepsListContainer = null
+        stepsHeaderTitle = null
+        stepsShizukuBadge = null
+        if (panelView == null) {
+            isSettingsPanelOpen.set(false)
+        }
+    }
+
+    private fun startShizukuLiveRecord(target: RecordTarget) {
+        if (!Settings.canDrawOverlays(this)) return
+        DialogSkipAccessibilityService.instance?.stopMacro("start_recording")
+        hideSettingsPanel()
+        hideInGameStepsPanel()
+        closeVisualStepPicker()
+        closeSectorMarkup()
+
+        activeRecordTarget = target
+        ShizukuRecorderController.startRecording(this) { ok, err ->
+            scope.launch {
+                if (!ok) {
+                    activeRecordTarget = null
+                    Toast.makeText(this@OverlayService, err ?: "Не удалось начать запись Shizuku", Toast.LENGTH_LONG).show()
+                    showInGameStepsPanel()
+                } else {
+                    showLiveRecorderPill(target)
+                    val hint = when (target) {
+                        is RecordTarget.ReplaceStep -> "Выполните шаг пальцем в игре, затем нажмите «✓ Сохранить»"
+                        else -> "Запись идёт — играйте как обычно, затем нажмите «✓ Сохранить»"
+                    }
+                    Toast.makeText(this@OverlayService, hint, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun showLiveRecorderPill(target: RecordTarget) {
+        removeLiveRecorderPill()
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedRect(colorBg, dp(16).toFloat(), colorRed, dp(2))
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+        }
+        val statusTv = TextView(this).apply {
+            text = "● 0.0с · 0"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, dp(8), 0)
+        }
+        bar.addView(statusTv)
+        bar.addView(
+            makeActionButton("✓ Сохранить", colorGreen, Color.WHITE) {
+                finishShizukuLiveRecord(save = true)
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(9), dp(5), dp(9), dp(5))
+            },
+        )
+        bar.addView(
+            makeActionButton("✕", colorNeutral, colorTextPrimary) {
+                finishShizukuLiveRecord(save = false)
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(5) }
+            },
+        )
+
+        val lp = createOverlayLayoutParams(
+            width = WindowManager.LayoutParams.WRAP_CONTENT,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            touchable = true,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(4)
+        }
+        liveRecordPillView = bar
+        liveRecordLabel = statusTv
+        safeAddView(bar, lp)
+
+        liveRecordTimerJob?.cancel()
+        liveRecordTimerJob = scope.launch {
+            val prefix = if (target is RecordTarget.ReplaceStep) "● Шаг ${target.stepIndex + 1} · " else "● "
+            while (isActive && liveRecordPillView != null) {
+                val info = ShizukuRecorderController.liveInfo.value
+                val sec = if (info.startedAtElapsedMs > 0L) {
+                    (SystemClock.elapsedRealtime() - info.startedAtElapsedMs) / 1000f
+                } else {
+                    0f
+                }
+                liveRecordLabel?.text = "${prefix}${"%.1f".format(sec)}с · ${info.completedGestures}"
+                delay(150L)
+            }
+        }
+    }
+
+    private fun finishShizukuLiveRecord(save: Boolean) {
+        val target = activeRecordTarget
+        activeRecordTarget = null
+        removeLiveRecorderPill()
+
+        if (!save || target == null) {
+            ShizukuRecorderController.cancelRecording()
+            Toast.makeText(this, "Запись отменена", Toast.LENGTH_SHORT).show()
+            showInGameStepsPanel()
+            return
+        }
+
+        val recorded = ShizukuRecorderController.stopRecordingAndCompile(labelPrefix = "Запись")
+        if (recorded.isEmpty()) {
+            Toast.makeText(this, "Касаний не записано — попробуйте ещё раз", Toast.LENGTH_SHORT).show()
+            showInGameStepsPanel()
+            return
+        }
+
+        when (target) {
+            is RecordTarget.ReplaceStep -> {
+                val updated = if (recorded.size == 1) {
+                    val only = recorded.first()
+                    listOf(
+                        only.copy(
+                            label = target.originalLabel.ifBlank { only.label },
+                            delayAfterMs = target.originalDelayAfterMs,
+                            sectorId = null,
+                        ),
+                    )
+                } else {
+                    recorded
+                }
+                MacroStore.replaceStepAt(target.presetId, target.stepIndex, updated)
+                Toast.makeText(
+                    this,
+                    "Шаг ${target.stepIndex + 1} перезаписан (${updated.first().totalGestureDurationMs()} мс)",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            is RecordTarget.AppendToPreset -> {
+                MacroStore.appendSteps(target.presetId, recorded)
+                Toast.makeText(this, "Добавлено шагов: ${recorded.size}", Toast.LENGTH_SHORT).show()
+            }
+            is RecordTarget.NewPreset -> {
+                val num = MacroStore.presets.value.size + 1
+                val created = MacroPreset(
+                    id = UUID.randomUUID().toString(),
+                    name = "Запись #$num",
+                    repeatRuns = 1,
+                    steps = recorded,
+                )
+                MacroStore.upsertPreset(created)
+                MacroStore.selectPreset(created.id)
+                Toast.makeText(this, "Создан пресет «${created.name}» (${recorded.size} шаг.)", Toast.LENGTH_SHORT).show()
+            }
+        }
+        showInGameStepsPanel()
+    }
+
+    private fun removeLiveRecorderPill() {
+        liveRecordTimerJob?.cancel()
+        liveRecordTimerJob = null
+        liveRecordPillView?.let { safeRemoveView(it) }
+        liveRecordPillView = null
+        liveRecordLabel = null
     }
 
     private fun updatePanelUi() {
@@ -1847,6 +2451,8 @@ class OverlayService : Service() {
 
     private fun removeAllOverlayViews() {
         hideSettingsPanel()
+        hideInGameStepsPanel()
+        removeLiveRecorderPill()
         closeVisualStepPicker()
         closeSectorMarkup()
         removeTargetMarker()

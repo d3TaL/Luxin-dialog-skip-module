@@ -59,6 +59,7 @@ import io.github.d3tal.luxin.dialogskip.macro.SectorGroup
 import io.github.d3tal.luxin.dialogskip.macro.SectorStore
 import io.github.d3tal.luxin.dialogskip.macro.SectorVisualStyle
 import io.github.d3tal.luxin.dialogskip.macro.StepType
+import io.github.d3tal.luxin.dialogskip.shizuku.ShizukuRecorderController.ShizukuStatus
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -71,10 +72,14 @@ fun PresetsTabContent(
     a11yConnected: Boolean,
     overlayPermGranted: Boolean,
     macroProgress: MacroProgress?,
+    shizukuStatus: ShizukuStatus,
     onRunPreset: (MacroPreset) -> Unit,
     onStopPreset: () -> Unit,
     onLaunchStepPicker: (presetId: String, isSwipe: Boolean) -> Unit,
     onLaunchSectorMarkup: () -> Unit,
+    onLaunchInGameSteps: () -> Unit,
+    onStartLiveRecord: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
     onAutoAdaptSectors: () -> Unit,
     onCopyPresetJson: (MacroPreset) -> Unit,
     onImportPresetJson: () -> Unit,
@@ -129,6 +134,52 @@ fun PresetsTabContent(
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Стоп")
+                    }
+                }
+            }
+        }
+
+        // Live Recording (Shizuku) & In-Game Step Tester Card
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val shizukuText = when (shizukuStatus) {
+                    ShizukuStatus.READY -> "Shizuku подключён — можно записывать касания и джойстик прямо во время игры"
+                    ShizukuStatus.RECORDING -> "Идёт живая запись касаний..."
+                    ShizukuStatus.NO_PERMISSION -> "Shizuku запущен — выдайте доступ Luxin Tap для живой записи"
+                    ShizukuStatus.CONNECTING -> "Подключение к Shizuku..."
+                    ShizukuStatus.UNAVAILABLE -> "Запустите Shizuku для живой записи пальцем; тестировать и править шаги в игре можно и без него"
+                }
+                Text("Запись и тест в игре", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    shizukuText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onLaunchInGameSteps,
+                        enabled = overlayPermGranted,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Шаги в игре")
+                    }
+                    if (shizukuStatus == ShizukuStatus.NO_PERMISSION) {
+                        Button(
+                            onClick = onRequestShizukuPermission,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB58A3A), contentColor = Color.White),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Разрешить Shizuku")
+                        }
+                    } else {
+                        Button(
+                            onClick = onStartLiveRecord,
+                            enabled = overlayPermGranted && shizukuStatus == ShizukuStatus.READY,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828), contentColor = Color.White),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("● Записать")
+                        }
                     }
                 }
             }
