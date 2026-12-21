@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import io.github.d3tal.luxin.dialogskip.MainActivity
 import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
+import io.github.d3tal.luxin.dialogskip.macro.MacroGesturePlanner
 import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
@@ -354,10 +355,17 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     for ((index, step) in preset.steps.withIndex()) {
                         if (!isActive) break
                         // Pause safely if user opens our settings UI mid-macro
+                        var pausedForUi = false
                         while (isActive && (OverlayService.isSettingsPanelOpen.get() || OverlayService.isTargetEditMode.get() || MainActivity.isForeground.get())) {
+                            pausedForUi = true
                             delay(150L)
                         }
                         if (!isActive) break
+                        if (pausedForUi) {
+                            // Let target app regain window focus after settings/app hides
+                            delay(350L)
+                            if (!isActive) break
+                        }
 
                         _macroProgress.value = MacroProgress(
                             presetId = preset.id,
@@ -418,20 +426,24 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     val (x, y) = screen.toTapPoint(step.x1, step.y1)
                     val dur = step.durationMs.coerceIn(50, 30_000).toLong()
                     DiagnosticLogStore.log("MACRO", "Step $stepNumber/$totalSteps HOLD (${x.toInt()},${y.toInt()}) ${dur}ms (${step.label})")
-                    dispatchChunkedHold(x, y, dur)
+                    if (step.overlayTaps.isNotEmpty()) {
+                        dispatchPlannedMultiTouch(step, screen.width, screen.height)
+                    } else {
+                        dispatchSingleHold(x, y, dur)
+                    }
                 }
                 StepType.SWIPE -> {
                     val (x1, y1) = screen.toTapPoint(step.x1, step.y1)
                     val (x2, y2) = screen.toTapPoint(step.x2, step.y2)
-                    val moveMs = step.durationMs.coerceIn(40, 10_000).toLong()
+                    val moveMs = step.durationMs.coerceIn(20, 10_000).toLong()
                     val holdEndMs = step.holdEndMs.coerceIn(0, 30_000).toLong()
                     DiagnosticLogStore.log(
                         "MACRO",
                         "Step $stepNumber/$totalSteps SWIPE (${x1.toInt()},${y1.toInt()})->(${x2.toInt()},${y2.toInt()}) " +
-                            "move=${moveMs}ms hold=${holdEndMs}ms (${step.label})",
+                            "move=${moveMs}ms hold=${holdEndMs}ms segs=${step.extraSegments.size} taps=${step.overlayTaps.size} (${step.label})",
                     )
-                    if (holdEndMs > 0L) {
-                        dispatchSwipeAndHold(x1, y1, x2, y2, moveMs, holdEndMs)
+                    if (holdEndMs > 0L || step.extraSegments.isNotEmpty() || step.overlayTaps.isNotEmpty()) {
+                        dispatchPlannedMultiTouch(step, screen.width, screen.height)
                     } else {
                         val path = Path().apply {
                             moveTo(x1, y1)
@@ -449,94 +461,119 @@ class DialogSkipAccessibilityService : AccessibilityService() {
 
     private suspend fun dispatchPathGestureAwait(path: Path, durationMs: Long): Boolean {
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        return dispatchStrokeAwait(stroke, durationMs)
+        return dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build(), durationMs)
     }
 
-    private suspend fun dispatchChunkedHold(x: Float, y: Float, totalHoldMs: Long) {
-        val chunkMs = 500L
-        var remaining = totalHoldMs
-        val firstChunk = remaining.coerceAtMost(chunkMs)
-        remaining -= firstChunk
-        var stroke = GestureDescription.StrokeDescription(
+    private suspend fun dispatchSingleHold(x: Float, y: Float, totalHoldMs: Long) {
+        val stroke = GestureDescription.StrokeDescription(
             Path().apply { moveTo(x, y) },
             0L,
-            firstChunk,
-            remaining > 0L,
+            totalHoldMs,
+            false,
         )
-        var needRelease = remaining > 0L
+        var completed = false
         try {
-            if (!dispatchStrokeAwait(stroke, firstChunk)) {
-                needRelease = false
-                return
-            }
-            while (remaining > 0L) {
-                val nextChunk = remaining.coerceAtMost(chunkMs)
-                remaining -= nextChunk
-                val willCont = remaining > 0L
-                stroke = stroke.continueStroke(Path().apply { moveTo(x, y) }, 0L, nextChunk, willCont)
-                needRelease = willCont
-                if (!dispatchStrokeAwait(stroke, nextChunk)) {
-                    needRelease = false
-                    return
-                }
-            }
+            completed = dispatchGestureAwait(
+                GestureDescription.Builder().addStroke(stroke).build(),
+                totalHoldMs,
+            )
         } finally {
-            if (needRelease) {
+            if (!completed) {
+                // Cancel any in-flight long hold cleanly so virtual finger lifts immediately
                 runCatching {
-                    val release = stroke.continueStroke(Path().apply { moveTo(x, y) }, 0L, 15L, false)
+                    val release = GestureDescription.StrokeDescription(
+                        Path().apply { moveTo(x, y) },
+                        0L,
+                        15L,
+                        false,
+                    )
                     dispatchGesture(GestureDescription.Builder().addStroke(release).build(), null, null)
                 }
             }
         }
     }
 
-    private suspend fun dispatchSwipeAndHold(
-        x1: Float,
-        y1: Float,
-        x2: Float,
-        y2: Float,
-        moveMs: Long,
-        holdEndMs: Long,
-    ) {
-        val movePath = Path().apply {
-            moveTo(x1, y1)
-            lineTo(x2, y2)
-        }
-        var stroke = GestureDescription.StrokeDescription(movePath, 0L, moveMs, true)
-        var needRelease = true
+    /**
+     * Executes a continuous single- or multi-segment drag/joystick path with optional
+     * simultaneous 2nd-finger overlay taps (e.g. Jump / Dash while walking).
+     * Uses wall-clock compensation across slices so IPC overhead never accumulates drift.
+     */
+    private suspend fun dispatchPlannedMultiTouch(step: MacroStep, screenWidth: Int, screenHeight: Int) {
+        val slices = MacroGesturePlanner.buildSlices(step, screenWidth, screenHeight)
+        if (slices.isEmpty()) return
+
+        val gestureStartWallMs = SystemClock.elapsedRealtime()
+        var currentStroke: GestureDescription.StrokeDescription? = null
+        var lastX = slices.first().fromX
+        var lastY = slices.first().fromY
+        var needRelease = false
+        var inFlight = false
+        var finishedAll = false
+
         try {
-            if (!dispatchStrokeAwait(stroke, moveMs)) {
-                needRelease = false
-                return
-            }
-            val chunkMs = 500L
-            var remaining = holdEndMs
-            while (remaining > 0L) {
-                val nextChunk = remaining.coerceAtMost(chunkMs)
-                remaining -= nextChunk
-                val willCont = remaining > 0L
-                stroke = stroke.continueStroke(Path().apply { moveTo(x2, y2) }, 0L, nextChunk, willCont)
-                needRelease = willCont
-                if (!dispatchStrokeAwait(stroke, nextChunk)) {
+            for ((index, slice) in slices.withIndex()) {
+                val isFirst = index == 0
+                val willContinue = index < slices.lastIndex
+                val elapsed = SystemClock.elapsedRealtime() - gestureStartWallMs
+                val durMs = when {
+                    isFirst -> slice.durationMs.toLong()
+                    slice.tap != null -> slice.durationMs.toLong()
+                    slice.isHold -> (slice.endMs - elapsed).coerceAtLeast(20L)
+                    else -> slice.durationMs.toLong()
+                }
+
+                val fingerPath = Path().apply {
+                    moveTo(slice.fromX, slice.fromY)
+                    if (!slice.isHold) {
+                        lineTo(slice.toX, slice.toY)
+                    }
+                }
+                val primaryStroke = if (isFirst || currentStroke == null) {
+                    GestureDescription.StrokeDescription(fingerPath, 0L, durMs, willContinue)
+                } else {
+                    currentStroke.continueStroke(fingerPath, 0L, durMs, willContinue)
+                }
+                currentStroke = primaryStroke
+                lastX = slice.toX
+                lastY = slice.toY
+                needRelease = willContinue
+
+                val builder = GestureDescription.Builder().addStroke(primaryStroke)
+                slice.tap?.let { tap ->
+                    val tapPath = Path().apply { moveTo(tap.xPx, tap.yPx) }
+                    val safeOffset = tap.offsetMs.toLong().coerceIn(5L, (durMs - 20L).coerceAtLeast(5L))
+                    val safeTapDur = tap.durationMs.toLong().coerceIn(20L, (durMs - safeOffset).coerceAtLeast(20L))
+                    builder.addStroke(GestureDescription.StrokeDescription(tapPath, safeOffset, safeTapDur, false))
+                }
+
+                inFlight = true
+                val ok = dispatchGestureAwait(builder.build(), durMs)
+                inFlight = false
+                if (!ok) {
                     needRelease = false
                     return
                 }
             }
+            finishedAll = true
         } finally {
-            if (needRelease) {
+            if (!finishedAll) {
                 runCatching {
-                    val release = stroke.continueStroke(Path().apply { moveTo(x2, y2) }, 0L, 15L, false)
-                    dispatchGesture(GestureDescription.Builder().addStroke(release).build(), null, null)
+                    val releasePath = Path().apply { moveTo(lastX, lastY) }
+                    val releaseStroke = if (!inFlight && needRelease && currentStroke != null) {
+                        currentStroke.continueStroke(releasePath, 0L, 15L, false)
+                    } else {
+                        GestureDescription.StrokeDescription(releasePath, 0L, 15L, false)
+                    }
+                    dispatchGesture(GestureDescription.Builder().addStroke(releaseStroke).build(), null, null)
                 }
             }
         }
     }
 
-    private suspend fun dispatchStrokeAwait(
-        stroke: GestureDescription.StrokeDescription,
+    private suspend fun dispatchGestureAwait(
+        gesture: GestureDescription,
         durationMs: Long,
     ): Boolean {
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return withTimeoutOrNull(durationMs + 2000L) {
             suspendCancellableCoroutine { cont ->
                 val accepted = try {

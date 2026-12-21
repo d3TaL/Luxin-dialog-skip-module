@@ -11,6 +11,60 @@ enum class StepType {
     WAIT,
 }
 
+/**
+ * Extra waypoint appended to a continuous SWIPE gesture without lifting the finger
+ * (for smooth joystick steering mid-walk).
+ */
+data class PathSegment(
+    val x: Float,
+    val y: Float,
+    val moveMs: Int = 120,
+    val holdMs: Int = 0,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("x", x.toDouble())
+        put("y", y.toDouble())
+        put("moveMs", moveMs)
+        put("holdMs", holdMs)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): PathSegment = PathSegment(
+            x = obj.optDouble("x", 0.50).toFloat().coerceIn(0.02f, 0.98f),
+            y = obj.optDouble("y", 0.50).toFloat().coerceIn(0.02f, 0.98f),
+            moveMs = obj.optInt("moveMs", 120).coerceIn(0, 10_000),
+            holdMs = obj.optInt("holdMs", 0).coerceIn(0, 30_000),
+        )
+    }
+}
+
+/**
+ * Simultaneous 2nd-finger tap dispatched at [atMs] relative to the start of a SWIPE/HOLD step
+ * (for example tapping Jump or Dash while continuously holding the joystick).
+ */
+data class OverlayTap(
+    val atMs: Int,
+    val x: Float,
+    val y: Float,
+    val durationMs: Int = 60,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("atMs", atMs)
+        put("x", x.toDouble())
+        put("y", y.toDouble())
+        put("durationMs", durationMs)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): OverlayTap = OverlayTap(
+            atMs = obj.optInt("atMs", 0).coerceIn(0, 55_000),
+            x = obj.optDouble("x", 0.50).toFloat().coerceIn(0.02f, 0.98f),
+            y = obj.optDouble("y", 0.50).toFloat().coerceIn(0.02f, 0.98f),
+            durationMs = obj.optInt("durationMs", 60).coerceIn(20, 400),
+        )
+    }
+}
+
 data class MacroStep(
     val id: String = UUID.randomUUID().toString(),
     val label: String = "",
@@ -23,7 +77,14 @@ data class MacroStep(
     val holdEndMs: Int = 0,
     val delayAfterMs: Int = 400,
     val repeatCount: Int = 1,
+    val extraSegments: List<PathSegment> = emptyList(),
+    val overlayTaps: List<OverlayTap> = emptyList(),
 ) {
+    fun totalGestureDurationMs(): Int = when (type) {
+        StepType.SWIPE -> durationMs + holdEndMs + extraSegments.sumOf { it.moveMs + it.holdMs }
+        else -> durationMs
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("label", label)
@@ -36,12 +97,38 @@ data class MacroStep(
         put("holdEndMs", holdEndMs)
         put("delayAfterMs", delayAfterMs)
         put("repeatCount", repeatCount)
+        if (extraSegments.isNotEmpty()) {
+            put("extraSegments", JSONArray().apply { extraSegments.forEach { put(it.toJson()) } })
+        }
+        if (overlayTaps.isNotEmpty()) {
+            put("overlayTaps", JSONArray().apply { overlayTaps.forEach { put(it.toJson()) } })
+        }
     }
 
     companion object {
         fun fromJson(obj: JSONObject): MacroStep {
             val type = runCatching { StepType.valueOf(obj.optString("type", StepType.TAP.name)) }
                 .getOrDefault(StepType.TAP)
+            val segArr = obj.optJSONArray("extraSegments")
+            val segments = if (segArr != null && segArr.length() > 0) {
+                ArrayList<PathSegment>(segArr.length()).apply {
+                    for (i in 0 until segArr.length()) {
+                        segArr.optJSONObject(i)?.let { add(PathSegment.fromJson(it)) }
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            val tapArr = obj.optJSONArray("overlayTaps")
+            val taps = if (tapArr != null && tapArr.length() > 0) {
+                ArrayList<OverlayTap>(tapArr.length()).apply {
+                    for (i in 0 until tapArr.length()) {
+                        tapArr.optJSONObject(i)?.let { add(OverlayTap.fromJson(it)) }
+                    }
+                }
+            } else {
+                emptyList()
+            }
             return MacroStep(
                 id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
                 label = obj.optString("label", ""),
@@ -54,6 +141,8 @@ data class MacroStep(
                 holdEndMs = obj.optInt("holdEndMs", 0).coerceIn(0, 30_000),
                 delayAfterMs = obj.optInt("delayAfterMs", 400).coerceIn(0, 60_000),
                 repeatCount = obj.optInt("repeatCount", 1).coerceIn(1, 50),
+                extraSegments = segments,
+                overlayTaps = taps,
             )
         }
     }

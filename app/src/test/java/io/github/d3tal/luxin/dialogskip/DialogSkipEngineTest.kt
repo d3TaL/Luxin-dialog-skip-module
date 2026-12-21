@@ -2,6 +2,9 @@ package io.github.d3tal.luxin.dialogskip
 
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetrics
 import io.github.d3tal.luxin.dialogskip.macro.DefaultPresets
+import io.github.d3tal.luxin.dialogskip.macro.MacroGesturePlanner
+import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
+import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
 import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
@@ -268,18 +271,44 @@ class DialogSkipEngineTest {
     }
 
     @Test
-    fun defaultDailyRoutePresetHasValidRelativeCoordsAndRoundTripsJson() {
+    fun defaultDailyRoutePresetHasValidRelativeCoordsZoomSwipeAndRoundTripsJson() {
         val preset = DefaultPresets.dailyRoutePreset()
-        assertTrue(preset.steps.size >= 30)
+        assertEquals(31, preset.steps.size)
         assertTrue(preset.steps.any { it.type == StepType.TAP })
-        assertTrue(preset.steps.any { it.type == StepType.SWIPE && it.holdEndMs > 0 })
-        assertTrue(preset.steps.any { it.type == StepType.SWIPE && it.holdEndMs == 0 })
+
+        // Step 4 must be the map zoom slider swipe UP on the left side
+        val zoomStep = preset.steps[3]
+        assertEquals(StepType.SWIPE, zoomStep.type)
+        assertTrue("Map zoom must swipe UP (y2 < y1)", zoomStep.y2 < zoomStep.y1)
+        assertEquals(0.054f, zoomStep.x1, 0.005f)
+
+        // Step 8 (Walk 1) has simultaneous Jump overlay tap + left veer segment (5200ms total)
+        val walk1 = preset.steps[7]
+        assertEquals(StepType.SWIPE, walk1.type)
+        assertEquals(5200, walk1.totalGestureDurationMs())
+        assertEquals(1, walk1.extraSegments.size)
+        assertEquals(1, walk1.overlayTaps.size)
+
+        // Step 15 (Walk 2) has 2 simultaneous Dash overlay taps + 4 steering segments (7630ms total)
+        val walk2 = preset.steps[14]
+        assertEquals(StepType.SWIPE, walk2.type)
+        assertEquals(7630, walk2.totalGestureDurationMs())
+        assertEquals(4, walk2.extraSegments.size)
+        assertEquals(2, walk2.overlayTaps.size)
 
         for (step in preset.steps) {
             assertTrue("x1 out of range in ${step.label}", step.x1 in 0.02f..0.98f)
             assertTrue("y1 out of range in ${step.label}", step.y1 in 0.02f..0.98f)
             assertTrue("x2 out of range in ${step.label}", step.x2 in 0.02f..0.98f)
             assertTrue("y2 out of range in ${step.label}", step.y2 in 0.02f..0.98f)
+            for (seg in step.extraSegments) {
+                assertTrue("seg.x out of range in ${step.label}", seg.x in 0.02f..0.98f)
+                assertTrue("seg.y out of range in ${step.label}", seg.y in 0.02f..0.98f)
+            }
+            for (tap in step.overlayTaps) {
+                assertTrue("tap.x out of range in ${step.label}", tap.x in 0.02f..0.98f)
+                assertTrue("tap.y out of range in ${step.label}", tap.y in 0.02f..0.98f)
+            }
         }
 
         val json = MacroStore.serializeStorageJson(listOf(preset), preset.id)
@@ -288,7 +317,81 @@ class DialogSkipEngineTest {
         assertEquals(1, restoredList.size)
         assertEquals(preset.name, restoredList.first().name)
         assertEquals(preset.steps.size, restoredList.first().steps.size)
-        assertEquals(preset.steps[7].holdEndMs, restoredList.first().steps[7].holdEndMs)
+        assertEquals(walk1.extraSegments, restoredList.first().steps[7].extraSegments)
+        assertEquals(walk1.overlayTaps, restoredList.first().steps[7].overlayTaps)
+        assertEquals(walk2.overlayTaps, restoredList.first().steps[14].overlayTaps)
+    }
+
+    @Test
+    fun gesturePlannerProducesContiguousMultiTouchSlicesForWalksAndZoom() {
+        val preset = DefaultPresets.dailyRoutePreset()
+
+        // 1. Map zoom slider swipe + short end hold
+        val zoomSlices = MacroGesturePlanner.buildSlices(preset.steps[3], 2340, 1080)
+        assertEquals(2, zoomSlices.size)
+        assertEquals(0, zoomSlices.first().startMs)
+        assertEquals(400, zoomSlices.last().endMs)
+        assertFalse(zoomSlices[0].isHold)
+        assertTrue(zoomSlices[1].isHold)
+
+        // 2. Walk 1 (5200ms) with simultaneous Jump at 2700ms
+        val w1Slices = MacroGesturePlanner.buildSlices(preset.steps[7], 2340, 1080)
+        assertEquals(0, w1Slices.first().startMs)
+        assertEquals(5200, w1Slices.last().endMs)
+        val w1Taps = w1Slices.filter { it.tap != null }
+        assertEquals(1, w1Taps.size)
+        val jumpSlice = w1Taps.first()
+        assertEquals(2700, jumpSlice.startMs + jumpSlice.tap!!.offsetMs)
+        assertTrue(jumpSlice.tap!!.offsetMs + jumpSlice.tap!!.durationMs <= jumpSlice.durationMs)
+        for (i in 1 until w1Slices.size) {
+            assertEquals("Contiguous time", w1Slices[i - 1].endMs, w1Slices[i].startMs)
+            assertEquals("Contiguous X", w1Slices[i - 1].toX, w1Slices[i].fromX, 0.5f)
+            assertEquals("Contiguous Y", w1Slices[i - 1].toY, w1Slices[i].fromY, 0.5f)
+            assertTrue("Min slice dur >= 10ms", w1Slices[i].durationMs >= 10)
+        }
+
+        // 3. Walk 2 (7630ms) with 2 simultaneous Dashes at 1500ms & 5800ms
+        val w2Slices = MacroGesturePlanner.buildSlices(preset.steps[14], 1560, 720)
+        assertEquals(0, w2Slices.first().startMs)
+        assertEquals(7630, w2Slices.last().endMs)
+        val w2Taps = w2Slices.filter { it.tap != null }
+        assertEquals(2, w2Taps.size)
+        assertEquals(1500, w2Taps[0].startMs + w2Taps[0].tap!!.offsetMs)
+        assertEquals(5800, w2Taps[1].startMs + w2Taps[1].tap!!.offsetMs)
+        for (i in 1 until w2Slices.size) {
+            assertEquals(w2Slices[i - 1].endMs, w2Slices[i].startMs)
+            assertEquals(w2Slices[i - 1].toX, w2Slices[i].fromX, 0.5f)
+            assertEquals(w2Slices[i - 1].toY, w2Slices[i].fromY, 0.5f)
+            assertTrue(w2Slices[i].durationMs >= 10)
+        }
+    }
+
+    @Test
+    fun macroStoreAutoMigratesV1DefaultRouteWhileKeepingCustomPresets() {
+        val oldDefault = MacroPreset(
+            id = DefaultPresets.DAILY_ROUTE_ID,
+            name = "Ежедневный маршрут",
+            steps = listOf(MacroStep(label = "Old step")),
+        )
+        val custom = MacroPreset(
+            id = "custom_1",
+            name = "Мой пресет",
+            steps = listOf(MacroStep(label = "Custom tap")),
+        )
+        val v1Json = MacroStore.serializeStorageJson(
+            presets = listOf(oldDefault, custom),
+            selectedId = oldDefault.id,
+            defaultRouteVersion = 1,
+        )
+        val loaded = MacroStore.parseStorageJsonFull(v1Json)
+        assertEquals(1, loaded.defaultRouteVersion)
+
+        val migrated = MacroStore.migrateDefaultPresetIfNeeded(loaded)
+        assertEquals(DefaultPresets.DAILY_ROUTE_VERSION, migrated.defaultRouteVersion)
+        assertEquals(2, migrated.presets.size)
+        assertEquals(31, migrated.presets[0].steps.size)
+        assertEquals("Мой пресет", migrated.presets[1].name)
+        assertEquals(1, migrated.presets[1].steps.size)
     }
 
     private fun drawInvertedChevron(

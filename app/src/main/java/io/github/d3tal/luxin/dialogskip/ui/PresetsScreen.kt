@@ -384,7 +384,11 @@ private fun PresetEditorView(
                         val typeTitle = when (step.type) {
                             StepType.TAP -> if (step.repeatCount > 1) "Тап ×${step.repeatCount}" else "Тап"
                             StepType.HOLD -> "Удержание"
-                            StepType.SWIPE -> if (step.holdEndMs > 0) "Свайп+удерж." else "Свайп"
+                            StepType.SWIPE -> when {
+                                step.extraSegments.isNotEmpty() || step.overlayTaps.isNotEmpty() -> "Маршрут"
+                                step.holdEndMs > 0 -> "Свайп+удерж."
+                                else -> "Свайп"
+                            }
                             StepType.WAIT -> "Пауза"
                         }
                         Text(
@@ -397,7 +401,14 @@ private fun PresetEditorView(
                             StepType.HOLD -> "${step.durationMs} мс (${(step.x1 * 100).roundToInt()}%, ${(step.y1 * 100).roundToInt()}%) · пауза ${step.delayAfterMs} мс"
                             StepType.SWIPE -> buildString {
                                 append("(${(step.x1 * 100).roundToInt()}%,${(step.y1 * 100).roundToInt()}%)→(${(step.x2 * 100).roundToInt()}%,${(step.y2 * 100).roundToInt()}%)")
-                                if (step.holdEndMs > 0) append(" · удерж. ${step.holdEndMs} мс")
+                                if (step.extraSegments.isNotEmpty()) {
+                                    append(" · всего ${step.totalGestureDurationMs()} мс")
+                                } else if (step.holdEndMs > 0) {
+                                    append(" · удерж. ${step.holdEndMs} мс")
+                                }
+                                if (step.overlayTaps.isNotEmpty()) {
+                                    append(" · +${step.overlayTaps.size} наж.")
+                                }
                                 append(" · пауза ${step.delayAfterMs} мс")
                             }
                         }

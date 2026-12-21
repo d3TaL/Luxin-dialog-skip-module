@@ -30,6 +30,12 @@ object MacroStore {
     private val _selectedPresetId = MutableStateFlow<String?>(null)
     val selectedPresetId: StateFlow<String?> = _selectedPresetId.asStateFlow()
 
+    internal data class LoadedStorage(
+        val presets: List<MacroPreset>,
+        val selectedId: String?,
+        val defaultRouteVersion: Int,
+    )
+
     fun ensureLoaded(context: Context) {
         if (initialized) return
         synchronized(lock) {
@@ -37,25 +43,44 @@ object MacroStore {
             val file = File(context.applicationContext.filesDir, FILE_NAME)
             storageFile = file
             val loaded = if (file.isFile) {
-                runCatching { parseStorageJson(file.readText(StandardCharsets.UTF_8)) }
+                runCatching { parseStorageJsonFull(file.readText(StandardCharsets.UTF_8)) }
                     .onFailure { DiagnosticLogStore.warn("MACRO", "Failed to read presets: ${it.message}") }
                     .getOrNull()
             } else {
                 null
             }
-            if (loaded == null || loaded.first.isEmpty()) {
+            if (loaded == null || loaded.presets.isEmpty()) {
                 val starter = listOf(DefaultPresets.dailyRoutePreset())
                 _presets.value = starter
                 _selectedPresetId.value = starter.first().id
                 persistLocked()
             } else {
-                _presets.value = loaded.first
-                val sel = loaded.second?.takeIf { id -> loaded.first.any { it.id == id } }
-                    ?: loaded.first.firstOrNull()?.id
+                val migrated = migrateDefaultPresetIfNeeded(loaded)
+                _presets.value = migrated.presets
+                val sel = migrated.selectedId?.takeIf { id -> migrated.presets.any { it.id == id } }
+                    ?: migrated.presets.firstOrNull()?.id
                 _selectedPresetId.value = sel
+                if (migrated.defaultRouteVersion != loaded.defaultRouteVersion) {
+                    persistLocked()
+                }
             }
             initialized = true
         }
+    }
+
+    internal fun migrateDefaultPresetIfNeeded(loaded: LoadedStorage): LoadedStorage {
+        if (loaded.defaultRouteVersion >= DefaultPresets.DAILY_ROUTE_VERSION) return loaded
+        val updatedList = loaded.presets.map { preset ->
+            if (preset.id == DefaultPresets.DAILY_ROUTE_ID) {
+                DefaultPresets.dailyRoutePreset()
+            } else {
+                preset
+            }
+        }
+        return loaded.copy(
+            presets = updatedList,
+            defaultRouteVersion = DefaultPresets.DAILY_ROUTE_VERSION,
+        )
     }
 
     fun getSelectedPreset(): MacroPreset? {
@@ -139,9 +164,14 @@ object MacroStore {
         return fresh
     }
 
-    internal fun serializeStorageJson(presets: List<MacroPreset>, selectedId: String?): String {
+    internal fun serializeStorageJson(
+        presets: List<MacroPreset>,
+        selectedId: String?,
+        defaultRouteVersion: Int = DefaultPresets.DAILY_ROUTE_VERSION,
+    ): String {
         val root = JSONObject()
         root.put("version", 1)
+        root.put("defaultRouteVersion", defaultRouteVersion)
         if (selectedId != null) root.put("selectedId", selectedId)
         val arr = JSONArray()
         presets.forEach { arr.put(it.toJson()) }
@@ -150,15 +180,25 @@ object MacroStore {
     }
 
     internal fun parseStorageJson(raw: String): Pair<List<MacroPreset>, String?> {
+        val full = parseStorageJsonFull(raw)
+        return full.presets to full.selectedId
+    }
+
+    internal fun parseStorageJsonFull(raw: String): LoadedStorage {
         val root = JSONObject(raw)
         val selectedId = root.optString("selectedId").takeIf { it.isNotBlank() }
+        val defaultRouteVersion = root.optInt("defaultRouteVersion", 1)
         val arr = root.optJSONArray("presets") ?: JSONArray()
         val list = ArrayList<MacroPreset>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             list.add(MacroPreset.fromJson(obj))
         }
-        return list to selectedId
+        return LoadedStorage(
+            presets = list,
+            selectedId = selectedId,
+            defaultRouteVersion = defaultRouteVersion,
+        )
     }
 
     private fun persistLocked() {
