@@ -280,12 +280,12 @@ class DialogSkipEngineTest {
         assertEquals(31, preset.steps.size)
         assertTrue(preset.steps.any { it.type == StepType.TAP })
 
-        // Step 4 must be a 2-finger PINCH zoom linked to the map zoom sector
+        // Step 4 must be a single-stroke SWIPE up along the map zoom slider sector
         val zoomStep = preset.steps[3]
-        assertEquals(StepType.PINCH, zoomStep.type)
-        assertTrue("Map pinch must zoom IN (y2 > x2)", zoomStep.y2 > zoomStep.x2)
-        assertEquals(DefaultSectors.MAP_ZOOM_AREA, zoomStep.sectorId)
-        assertEquals(2, zoomStep.repeatCount)
+        assertEquals(StepType.SWIPE, zoomStep.type)
+        assertTrue("Map slider swipe must go UP (y2 < y1)", zoomStep.y2 < zoomStep.y1)
+        assertEquals(DefaultSectors.MAP_ZOOM_SLIDER, zoomStep.sectorId)
+        assertEquals(0, zoomStep.holdEndMs)
 
         // Step 8 (Walk 1) has simultaneous Jump overlay tap + left veer segment (5200ms total)
         val walk1 = preset.steps[7]
@@ -402,7 +402,7 @@ class DialogSkipEngineTest {
     @Test
     fun sectorsAdaptAcrossAspectRatiosCutoutsAndResolveMacroSteps() {
         val refs = DefaultSectors.referenceSectors()
-        assertEquals(22, refs.size)
+        assertEquals(23, refs.size)
 
         // 16:9 (1920x1080) has narrower aspect ratio than 19.5:9 -> CENTER-anchored right options shift further right
         val choiceRef = refs.first { it.id == DefaultSectors.UI_CHOICE_1 }
@@ -440,6 +440,17 @@ class DialogSkipEngineTest {
         assertEquals(0.115f, resolved.extraSegments.first().x, 0.001f) // 0.080 + 0.035
         assertEquals(0.910f, resolved.overlayTaps.first().x, 0.001f)
         assertEquals(0.650f, resolved.overlayTaps.first().y, 0.001f)
+
+        // SLIDER_V resolution aligns swipe X and vertical range strictly along the calibrated zoom bar
+        val zoomStep = preset.steps[3]
+        val customSlider = refs.first { it.id == DefaultSectors.MAP_ZOOM_SLIDER }.copy(cx = 0.042f, cy = 0.500f, h = 0.300f)
+        val resolvedZoom = zoomStep.resolveWithSectors { id ->
+            if (id == DefaultSectors.MAP_ZOOM_SLIDER) customSlider else null
+        }
+        assertEquals(0.042f, resolvedZoom.x1, 0.001f)
+        assertEquals(0.042f, resolvedZoom.x2, 0.001f)
+        assertEquals(0.575f, resolvedZoom.y1, 0.002f) // 0.500 + 0.300 * 0.25
+        assertEquals(0.392f, resolvedZoom.y2, 0.002f) // 0.500 - 0.300 * 0.36
     }
 
     @Test
@@ -485,6 +496,13 @@ class DialogSkipEngineTest {
         val mapRes = ScreenSectorDetector.detectFromPixels(pixels, w, h, SectorGroup.MAP)
         assertNotNull("Expected measured left inset from zoom bar", mapRes.measuredLeftInsetPct)
         assertEquals(0.035f, mapRes.measuredLeftInsetPct!!, 0.015f)
+        val sliderPos = mapRes.detectedSectors[DefaultSectors.MAP_ZOOM_SLIDER]
+        assertNotNull("Expected MAP_ZOOM_SLIDER detection", sliderPos)
+        assertEquals(0.054f, sliderPos!!.first, 0.010f)
+        assertEquals(0.525f, sliderPos.second, 0.020f)
+        val sliderH = mapRes.detectedHeights[DefaultSectors.MAP_ZOOM_SLIDER]
+        assertNotNull("Expected MAP_ZOOM_SLIDER height detection", sliderH)
+        assertEquals(0.310f, sliderH!!, 0.025f)
     }
 
     private fun drawInvertedChevron(

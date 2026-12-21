@@ -26,6 +26,7 @@ enum class SectorAnchor {
 enum class SectorVisualStyle {
     BOX,
     JOYSTICK,
+    SLIDER_V,
     PINCH_ZONE,
 }
 
@@ -102,6 +103,7 @@ object DefaultSectors {
 
     const val MAP_REGIONS = "map_regions"
     const val MAP_REGION_TARGET = "map_region_1"
+    const val MAP_ZOOM_SLIDER = "map_zoom_slider"
     const val MAP_ZOOM_AREA = "map_zoom_area"
     const val MAP_WAYPOINT = "map_waypoint"
     const val MAP_WAYPOINT_ROW = "map_waypoint_row"
@@ -131,7 +133,8 @@ object DefaultSectors {
         // Group 2: Map
         ScreenSector(MAP_REGIONS, "Регионы", SectorGroup.MAP, SectorAnchor.RIGHT, 0.870f, 0.920f, 0.15f, 0.075f),
         ScreenSector(MAP_REGION_TARGET, "Мондштадт", SectorGroup.MAP, SectorAnchor.RIGHT, 0.700f, 0.210f, 0.14f, 0.065f),
-        ScreenSector(MAP_ZOOM_AREA, "Зона зума", SectorGroup.MAP, SectorAnchor.CENTER, 0.500f, 0.500f, 0.44f, 0.36f, SectorVisualStyle.PINCH_ZONE),
+        ScreenSector(MAP_ZOOM_SLIDER, "Слайдер зума", SectorGroup.MAP, SectorAnchor.LEFT, 0.054f, 0.523f, 0.055f, 0.310f, SectorVisualStyle.SLIDER_V),
+        ScreenSector(MAP_ZOOM_AREA, "Зона зума", SectorGroup.MAP, SectorAnchor.CENTER, 0.440f, 0.440f, 0.24f, 0.18f, SectorVisualStyle.PINCH_ZONE),
         ScreenSector(MAP_WAYPOINT, "Телепорт", SectorGroup.MAP, SectorAnchor.CENTER, 0.550f, 0.720f, 0.065f, 0.10f),
         ScreenSector(MAP_WAYPOINT_ROW, "Строка телеп.", SectorGroup.MAP, SectorAnchor.CENTER, 0.700f, 0.735f, 0.18f, 0.060f),
         ScreenSector(MAP_TELEPORT_BTN, "Кн. Телепорт", SectorGroup.MAP, SectorAnchor.RIGHT, 0.850f, 0.920f, 0.16f, 0.070f),

@@ -830,8 +830,8 @@ class OverlayService : Service() {
         isTargetEditMode.set(true)
 
         val screen = ScreenMetricsHelper.getScreenMetrics(this)
-        val markup = SectorMarkupOverlayView(this) { sectorId, newCx, newCy ->
-            SectorStore.updateSectorPosition(sectorId, newCx, newCy, markCalibrated = true)
+        val markup = SectorMarkupOverlayView(this) { sectorId, newCx, newCy, newH ->
+            SectorStore.updateSectorGeometry(sectorId, newCx, newCy, newH, markCalibrated = true)
         }
         markup.setSectors(SectorStore.getSectorsForGroup(group))
 
@@ -1026,8 +1026,12 @@ class OverlayService : Service() {
                 } finally {
                     bmp.recycle()
                 }
-                if (summary.detectedSectors.isNotEmpty()) {
-                    SectorStore.applyBatchUpdates(summary.detectedSectors, markCalibrated = true)
+                if (summary.detectedSectors.isNotEmpty() || summary.detectedHeights.isNotEmpty()) {
+                    SectorStore.applyBatchUpdates(
+                        updates = summary.detectedSectors,
+                        heightUpdates = summary.detectedHeights,
+                        markCalibrated = true,
+                    )
                 }
                 if (summary.measuredLeftInsetPct != null || summary.measuredRightInsetPct != null) {
                     val metrics = ScreenMetricsHelper.getScreenMetrics(this@OverlayService)
@@ -2180,11 +2184,12 @@ class OverlayService : Service() {
      */
     private inner class SectorMarkupOverlayView(
         context: Context,
-        private val onCommitPosition: (sectorId: String, cx: Float, cy: Float) -> Unit,
+        private val onCommitGeometry: (sectorId: String, cx: Float, cy: Float, h: Float) -> Unit,
     ) : View(context) {
 
         private var items: MutableList<ScreenSector> = mutableListOf()
         private var draggingIndex: Int = -1
+        private var dragHandleMode: Int = 0 // 0 = move center, 1 = resize SLIDER_V top (+), 2 = resize SLIDER_V bottom (-)
         private var dragOffsetX: Float = 0f
         private var dragOffsetY: Float = 0f
 
@@ -2287,6 +2292,32 @@ class OverlayService : Service() {
                         canvas.drawLine(cx, cy - radius * 0.45f, cx, cy + radius * 0.45f, stroke)
                         canvas.drawCircle(cx, cy, dp(5).toFloat(), centerDotPaint)
                     }
+                    SectorVisualStyle.SLIDER_V -> {
+                        tmpRect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+                        canvas.drawRoundRect(tmpRect, corner, corner, fill)
+                        canvas.drawRoundRect(tmpRect, corner, corner, stroke)
+
+                        val topY = cy - halfH
+                        val botY = cy + halfH
+                        val handleR = dp(10).toFloat()
+                        // Vertical slider track + upward swipe arrow (exact start -> end)
+                        val swipeStartY = cy + sector.h * hF * 0.25f
+                        val swipeEndY = cy - sector.h * hF * 0.36f
+                        canvas.drawLine(cx, topY + handleR, cx, botY - handleR, stroke)
+                        canvas.drawLine(cx, swipeStartY, cx, swipeEndY, strokeActive)
+                        val arr = dp(6).toFloat()
+                        canvas.drawLine(cx, swipeEndY, cx - arr, swipeEndY + arr, strokeActive)
+                        canvas.drawLine(cx, swipeEndY, cx + arr, swipeEndY + arr, strokeActive)
+
+                        // Top `+` and bottom `-` draggable resize handles
+                        canvas.drawCircle(cx, topY, handleR, labelBgPaint)
+                        canvas.drawCircle(cx, topY, handleR, stroke)
+                        canvas.drawText("+", cx, topY + dp(4), labelTextPaint)
+
+                        canvas.drawCircle(cx, botY, handleR, labelBgPaint)
+                        canvas.drawCircle(cx, botY, handleR, stroke)
+                        canvas.drawText("−", cx, botY + dp(4), labelTextPaint)
+                    }
                     SectorVisualStyle.PINCH_ZONE -> {
                         tmpRect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
                         canvas.drawRoundRect(tmpRect, corner, corner, fill)
@@ -2312,18 +2343,19 @@ class OverlayService : Service() {
                 val textW = labelTextPaint.measureText(tag)
                 val padX = dp(7).toFloat()
                 val pillH = dp(18).toFloat()
-                val labelY = if (sector.style == SectorVisualStyle.PINCH_ZONE) {
-                    cy
-                } else {
-                    (cy - halfH - dp(10)).coerceAtLeast(pillH + dp(4))
+                val labelY = when (sector.style) {
+                    SectorVisualStyle.PINCH_ZONE -> cy
+                    SectorVisualStyle.SLIDER_V -> (cy - halfH - dp(20)).coerceAtLeast(pillH + dp(4))
+                    else -> (cy - halfH - dp(10)).coerceAtLeast(pillH + dp(4))
                 }
-                tmpRect.set(cx - textW / 2f - padX, labelY - pillH / 2f, cx + textW / 2f + padX, labelY + pillH / 2f)
+                val labelCx = (cx).coerceIn(textW / 2f + padX + dp(4), wF - textW / 2f - padX - dp(4))
+                tmpRect.set(labelCx - textW / 2f - padX, labelY - pillH / 2f, labelCx + textW / 2f + padX, labelY + pillH / 2f)
                 canvas.drawRoundRect(tmpRect, dp(6).toFloat(), dp(6).toFloat(), labelBgPaint)
-                canvas.drawText(tag, cx, labelY + dp(4), labelTextPaint)
+                canvas.drawText(tag, labelCx, labelY + dp(4), labelTextPaint)
 
                 if (isDragging) {
                     val coords = "${(sector.cx * 100).roundToInt()}%, ${(sector.cy * 100).roundToInt()}%"
-                    canvas.drawText(coords, cx, labelY - pillH / 2f - dp(4), coordTextPaint)
+                    canvas.drawText(coords, labelCx, labelY - pillH / 2f - dp(4), coordTextPaint)
                 }
             }
         }
@@ -2360,9 +2392,21 @@ class OverlayService : Service() {
                         }
                     }
                     if (hitIdx >= 0) {
+                        val s = items[hitIdx]
                         draggingIndex = hitIdx
-                        dragOffsetX = tx - items[hitIdx].cx * width
-                        dragOffsetY = ty - items[hitIdx].cy * height
+                        dragHandleMode = 0
+                        if (s.style == SectorVisualStyle.SLIDER_V) {
+                            val topY = (s.cy - s.h / 2f) * height
+                            val botY = (s.cy + s.h / 2f) * height
+                            val handleHit = dp(24).toFloat()
+                            if (abs(ty - topY) <= handleHit) {
+                                dragHandleMode = 1
+                            } else if (abs(ty - botY) <= handleHit) {
+                                dragHandleMode = 2
+                            }
+                        }
+                        dragOffsetX = tx - s.cx * width
+                        dragOffsetY = ty - s.cy * height
                         invalidate()
                         return true
                     }
@@ -2370,9 +2414,21 @@ class OverlayService : Service() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (draggingIndex in items.indices) {
-                        val newCx = ((tx - dragOffsetX) / width).coerceIn(0.02f, 0.98f)
-                        val newCy = ((ty - dragOffsetY) / height).coerceIn(0.02f, 0.98f)
-                        items[draggingIndex] = items[draggingIndex].copy(cx = newCx, cy = newCy, calibrated = true)
+                        val s = items[draggingIndex]
+                        if (s.style == SectorVisualStyle.SLIDER_V && dragHandleMode != 0) {
+                            val curTop = s.cy - s.h / 2f
+                            val curBot = s.cy + s.h / 2f
+                            val touchY = (ty / height).coerceIn(0.08f, 0.92f)
+                            val newTop = if (dragHandleMode == 1) touchY.coerceAtMost(curBot - 0.12f) else curTop
+                            val newBot = if (dragHandleMode == 2) touchY.coerceAtLeast(curTop + 0.12f) else curBot
+                            val newH = (newBot - newTop).coerceIn(0.12f, 0.58f)
+                            val newCy = ((newTop + newBot) / 2f).coerceIn(0.08f, 0.92f)
+                            items[draggingIndex] = s.copy(cy = newCy, h = newH, calibrated = true)
+                        } else {
+                            val newCx = ((tx - dragOffsetX) / width).coerceIn(0.02f, 0.98f)
+                            val newCy = ((ty - dragOffsetY) / height).coerceIn(0.02f, 0.98f)
+                            items[draggingIndex] = s.copy(cx = newCx, cy = newCy, calibrated = true)
+                        }
                         invalidate()
                         return true
                     }
@@ -2380,8 +2436,9 @@ class OverlayService : Service() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (draggingIndex in items.indices) {
                         val moved = items[draggingIndex]
-                        onCommitPosition(moved.id, moved.cx, moved.cy)
+                        onCommitGeometry(moved.id, moved.cx, moved.cy, moved.h)
                         draggingIndex = -1
+                        dragHandleMode = 0
                         invalidate()
                         return true
                     }

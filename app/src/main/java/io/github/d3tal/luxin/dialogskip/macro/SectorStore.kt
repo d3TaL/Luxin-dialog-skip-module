@@ -90,15 +90,40 @@ object SectorStore {
         }
     }
 
-    fun applyBatchUpdates(updates: Map<String, Pair<Float, Float>>, markCalibrated: Boolean = true) {
-        if (updates.isEmpty()) return
+    fun updateSectorGeometry(id: String, cx: Float, cy: Float, h: Float? = null, markCalibrated: Boolean = true) {
+        synchronized(lock) {
+            val next = _sectors.value.map { s ->
+                if (s.id == id) {
+                    s.copy(
+                        cx = cx.coerceIn(0.02f, 0.98f),
+                        cy = cy.coerceIn(0.02f, 0.98f),
+                        h = h?.coerceIn(0.05f, 0.60f) ?: s.h,
+                        calibrated = if (markCalibrated) true else s.calibrated,
+                    )
+                } else {
+                    s
+                }
+            }
+            _sectors.value = next
+            persistLocked()
+        }
+    }
+
+    fun applyBatchUpdates(
+        updates: Map<String, Pair<Float, Float>>,
+        heightUpdates: Map<String, Float> = emptyMap(),
+        markCalibrated: Boolean = true,
+    ) {
+        if (updates.isEmpty() && heightUpdates.isEmpty()) return
         synchronized(lock) {
             val next = _sectors.value.map { s ->
                 val pos = updates[s.id]
-                if (pos != null) {
+                val newH = heightUpdates[s.id]
+                if (pos != null || newH != null) {
                     s.copy(
-                        cx = pos.first.coerceIn(0.02f, 0.98f),
-                        cy = pos.second.coerceIn(0.02f, 0.98f),
+                        cx = pos?.first?.coerceIn(0.02f, 0.98f) ?: s.cx,
+                        cy = pos?.second?.coerceIn(0.02f, 0.98f) ?: s.cy,
+                        h = newH?.coerceIn(0.05f, 0.60f) ?: s.h,
                         calibrated = if (markCalibrated) true else s.calibrated,
                     )
                 } else {

@@ -8,7 +8,7 @@ package io.github.d3tal.luxin.dialogskip.macro
 object DefaultPresets {
 
     const val DAILY_ROUTE_ID = "preset_daily_route_v1"
-    const val DAILY_ROUTE_VERSION = 3
+    const val DAILY_ROUTE_VERSION = 4
 
     fun dailyRoutePreset(): MacroPreset = MacroPreset(
         id = DAILY_ROUTE_ID,
@@ -48,16 +48,16 @@ object DefaultPresets {
             ),
             MacroStep(
                 id = "dr_04",
-                label = "Приблизить карту (зум 2 пальцами)",
-                type = StepType.PINCH,
-                x1 = 0.500f,
-                y1 = 0.500f,
-                x2 = 0.065f,
-                y2 = 0.250f,
-                durationMs = 420,
-                delayAfterMs = 550,
-                repeatCount = 2,
-                sectorId = DefaultSectors.MAP_ZOOM_AREA,
+                label = "Приблизить карту (слайдер зума)",
+                type = StepType.SWIPE,
+                x1 = 0.054f,
+                y1 = 0.600f,
+                x2 = 0.054f,
+                y2 = 0.411f,
+                durationMs = 380,
+                holdEndMs = 0,
+                delayAfterMs = 750,
+                sectorId = DefaultSectors.MAP_ZOOM_SLIDER,
             ),
             MacroStep(
                 id = "dr_05",

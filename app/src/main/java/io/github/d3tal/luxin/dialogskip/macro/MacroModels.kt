@@ -122,21 +122,35 @@ data class MacroStep(
                 overlayTaps = resolvedTaps,
             )
             StepType.SWIPE -> {
-                val dx = sector.cx - x1
-                val dy = sector.cy - y1
-                copy(
-                    x1 = sector.cx,
-                    y1 = sector.cy,
-                    x2 = (x2 + dx).coerceIn(0.02f, 0.98f),
-                    y2 = (y2 + dy).coerceIn(0.02f, 0.98f),
-                    extraSegments = extraSegments.map { seg ->
-                        seg.copy(
-                            x = (seg.x + dx).coerceIn(0.02f, 0.98f),
-                            y = (seg.y + dy).coerceIn(0.02f, 0.98f),
-                        )
-                    },
-                    overlayTaps = resolvedTaps,
-                )
+                if (sector.style == SectorVisualStyle.SLIDER_V) {
+                    // Swipe directly along the calibrated vertical slider track (bottom thumb -> top max)
+                    val swipeUp = y2 <= y1
+                    val startY = if (swipeUp) sector.cy + sector.h * 0.25f else sector.cy - sector.h * 0.25f
+                    val endY = if (swipeUp) sector.cy - sector.h * 0.36f else sector.cy + sector.h * 0.36f
+                    copy(
+                        x1 = sector.cx,
+                        y1 = startY.coerceIn(0.02f, 0.98f),
+                        x2 = sector.cx,
+                        y2 = endY.coerceIn(0.02f, 0.98f),
+                        overlayTaps = resolvedTaps,
+                    )
+                } else {
+                    val dx = sector.cx - x1
+                    val dy = sector.cy - y1
+                    copy(
+                        x1 = sector.cx,
+                        y1 = sector.cy,
+                        x2 = (x2 + dx).coerceIn(0.02f, 0.98f),
+                        y2 = (y2 + dy).coerceIn(0.02f, 0.98f),
+                        extraSegments = extraSegments.map { seg ->
+                            seg.copy(
+                                x = (seg.x + dx).coerceIn(0.02f, 0.98f),
+                                y = (seg.y + dy).coerceIn(0.02f, 0.98f),
+                            )
+                        },
+                        overlayTaps = resolvedTaps,
+                    )
+                }
             }
             StepType.WAIT -> this
         }

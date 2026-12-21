@@ -18,6 +18,7 @@ object ScreenSectorDetector {
 
     data class DetectionSummary(
         val detectedSectors: Map<String, Pair<Float, Float>>,
+        val detectedHeights: Map<String, Float> = emptyMap(),
         val detectedNames: List<String>,
         val measuredLeftInsetPct: Float?,
         val measuredRightInsetPct: Float?,
@@ -42,9 +43,10 @@ object ScreenSectorDetector {
         group: SectorGroup,
     ): DetectionSummary {
         if (w < 100 || h < 100 || pixels.size < w * h) {
-            return DetectionSummary(emptyMap(), emptyList(), null, null, 0f)
+            return DetectionSummary(emptyMap(), emptyMap(), emptyList(), null, null, 0f)
         }
         val detected = LinkedHashMap<String, Pair<Float, Float>>()
+        val detectedHeights = LinkedHashMap<String, Float>()
         val names = ArrayList<String>()
         var measuredLeftInset: Float? = null
         var measuredRightInset: Float? = null
@@ -92,7 +94,9 @@ object ScreenSectorDetector {
             }
 
             SectorGroup.MAP -> {
-                findLeftZoomBarX(pixels, w, h)?.let { barX ->
+                findLeftZoomBar(pixels, w, h)?.let { (barX, barCy, barH) ->
+                    record(DefaultSectors.MAP_ZOOM_SLIDER, "Слайдер зума", barX, barCy)
+                    detectedHeights[DefaultSectors.MAP_ZOOM_SLIDER] = barH
                     val distFromLeftSafe = (0.054f - DefaultSectors.REF_LEFT_SAFE_PCT) * scaleRatio
                     measuredLeftInset = (barX - distFromLeftSafe).coerceIn(0f, 0.10f)
                 }
@@ -148,6 +152,7 @@ object ScreenSectorDetector {
 
         return DetectionSummary(
             detectedSectors = detected,
+            detectedHeights = detectedHeights,
             detectedNames = names,
             measuredLeftInsetPct = measuredLeftInset,
             measuredRightInsetPct = measuredRightInset,
@@ -320,31 +325,42 @@ object ScreenSectorDetector {
     }
 
     /**
-     * Detects the vertical map zoom bar on the left (`X 2..14%`, `Y 32..72%`):
+     * Detects the vertical map zoom bar on the left (`X 2..14%`, `Y 30..75%`):
      * bright `+` diamond near top, bright `-` diamond near bottom, dark track in between.
+     * Returns (cxPct, cyPct, heightPct) covering from `+` to `-`.
      */
-    private fun findLeftZoomBarX(pixels: IntArray, w: Int, h: Int): Float? {
+    private fun findLeftZoomBar(pixels: IntArray, w: Int, h: Int): Triple<Float, Float, Float>? {
         val x0 = (w * 0.020f).toInt()
         val x1 = (w * 0.140f).toInt()
-        val topY0 = (h * 0.32f).toInt()
-        val topY1 = (h * 0.43f).toInt()
-        val botY0 = (h * 0.62f).toInt()
-        val botY1 = (h * 0.74f).toInt()
+        val topY0 = (h * 0.30f).toInt()
+        val topY1 = (h * 0.44f).toInt()
+        val botY0 = (h * 0.60f).toInt()
+        val botY1 = (h * 0.76f).toInt()
         val midY0 = (h * 0.45f).toInt()
         val midY1 = (h * 0.60f).toInt()
 
         var bestScore = 0
         var bestX = -1
+        var bestTopY = 0f
+        var bestBotY = 0f
         for (x in x0..x1 step 2) {
             var topBright = 0
+            var topYSum = 0L
             for (y in topY0..topY1 step 2) {
-                if (isNeutralBright(pixels[y * w + x], 195)) topBright++
+                if (isNeutralBright(pixels[y * w + x], 195)) {
+                    topBright++
+                    topYSum += y
+                }
             }
             if (topBright < 3) continue
 
             var botBright = 0
+            var botYSum = 0L
             for (y in botY0..botY1 step 2) {
-                if (isNeutralBright(pixels[y * w + x], 195)) botBright++
+                if (isNeutralBright(pixels[y * w + x], 195)) {
+                    botBright++
+                    botYSum += y
+                }
             }
             if (botBright < 3) continue
 
@@ -359,10 +375,15 @@ object ScreenSectorDetector {
                 if (score > bestScore) {
                     bestScore = score
                     bestX = x
+                    bestTopY = topYSum.toFloat() / topBright
+                    bestBotY = botYSum.toFloat() / botBright
                 }
             }
         }
-        return if (bestX >= 0) bestX.toFloat() / w else null
+        if (bestX < 0) return null
+        val cyPct = ((bestTopY + bestBotY) * 0.5f / h).coerceIn(0.25f, 0.75f)
+        val hPct = ((bestBotY - bestTopY) / h).coerceIn(0.18f, 0.46f)
+        return Triple(bestX.toFloat() / w, cyPct, hPct)
     }
 
     /**
