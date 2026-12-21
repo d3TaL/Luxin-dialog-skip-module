@@ -19,8 +19,11 @@ import androidx.lifecycle.lifecycleScope
 import io.github.d3tal.luxin.dialogskip.contract.LuxinModuleContract
 import io.github.d3tal.luxin.dialogskip.diagnostics.DiagnosticLogStore
 import io.github.d3tal.luxin.dialogskip.diagnostics.LogExporter
+import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetricsHelper
 import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.SectorGroup
+import io.github.d3tal.luxin.dialogskip.macro.SectorStore
 import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
@@ -44,6 +47,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         prefs = ModulePrefs(this)
+        SectorStore.ensureLoaded(this)
         MacroStore.ensureLoaded(this)
 
         if (intent?.getBooleanExtra(EXTRA_OPEN_PRESETS_TAB, false) == true) {
@@ -76,6 +80,7 @@ class MainActivity : ComponentActivity() {
             val overlayRunning by OverlayService.isRunning.collectAsState()
             val presets by MacroStore.presets.collectAsState()
             val selectedPresetId by MacroStore.selectedPresetId.collectAsState()
+            val sectors by SectorStore.sectors.collectAsState()
             val macroProgress by DialogSkipAccessibilityService.macroProgress.collectAsState()
 
             SettingsScreen(
@@ -89,6 +94,7 @@ class MainActivity : ComponentActivity() {
                 overlayRunning = overlayRunning,
                 presets = presets,
                 selectedPresetId = selectedPresetId,
+                sectors = sectors,
                 macroProgress = macroProgress,
                 onOpenA11ySettings = { openAccessibilitySettings() },
                 onOpenOverlaySettings = { openOverlaySettings() },
@@ -103,6 +109,12 @@ class MainActivity : ComponentActivity() {
                 onRunPreset = { preset -> runPresetFromApp(preset) },
                 onStopPreset = { DialogSkipAccessibilityService.instance?.stopMacro("app_stop") },
                 onLaunchStepPicker = { presetId, isSwipe -> launchVisualStepPicker(presetId, isSwipe) },
+                onLaunchSectorMarkup = { launchSectorMarkup() },
+                onAutoAdaptSectors = {
+                    val metrics = ScreenMetricsHelper.getScreenMetrics(this)
+                    SectorStore.autoAdaptForScreen(metrics, group = null)
+                    Toast.makeText(this, "Сектора подогнаны под экран (${metrics.width}×${metrics.height})", Toast.LENGTH_SHORT).show()
+                },
                 onCopyPresetJson = { preset -> copyPresetJson(preset) },
                 onImportPresetJson = { importPresetFromClipboard() },
                 onExportLogs = { exportLogs() },
@@ -170,6 +182,15 @@ class MainActivity : ComponentActivity() {
             return
         }
         OverlayService.startStepPicker(this, presetId, isSwipe)
+        moveTaskToBack(true)
+    }
+
+    private fun launchSectorMarkup() {
+        if (!Settings.canDrawOverlays(this)) {
+            openOverlaySettings()
+            return
+        }
+        OverlayService.startSectorMarkup(this, SectorGroup.HUD)
         moveTaskToBack(true)
     }
 

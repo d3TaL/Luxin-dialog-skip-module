@@ -13,8 +13,10 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -48,20 +50,27 @@ import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.ScreenSector
+import io.github.d3tal.luxin.dialogskip.macro.SectorGroup
+import io.github.d3tal.luxin.dialogskip.macro.SectorStore
+import io.github.d3tal.luxin.dialogskip.macro.SectorVisualStyle
 import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
+import io.github.d3tal.luxin.dialogskip.vision.ScreenSectorDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -91,8 +100,10 @@ class OverlayService : Service() {
         const val ACTION_TOGGLE_VISIBILITY = "io.github.d3tal.luxin.dialogskip.TOGGLE_VISIBILITY"
         const val ACTION_TOGGLE_ENABLED = "io.github.d3tal.luxin.dialogskip.TOGGLE_ENABLED"
         const val ACTION_OPEN_STEP_PICKER = "io.github.d3tal.luxin.dialogskip.OPEN_STEP_PICKER"
+        const val ACTION_OPEN_SECTOR_MARKUP = "io.github.d3tal.luxin.dialogskip.OPEN_SECTOR_MARKUP"
         const val EXTRA_PICKER_PRESET_ID = "picker_preset_id"
         const val EXTRA_PICKER_IS_SWIPE = "picker_is_swipe"
+        const val EXTRA_MARKUP_GROUP = "markup_group"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -120,6 +131,17 @@ class OverlayService : Service() {
                 .setAction(ACTION_OPEN_STEP_PICKER)
                 .putExtra(EXTRA_PICKER_PRESET_ID, presetId)
                 .putExtra(EXTRA_PICKER_IS_SWIPE, isSwipe)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(i)
+            } else {
+                context.startService(i)
+            }
+        }
+
+        fun startSectorMarkup(context: Context, group: SectorGroup = SectorGroup.HUD) {
+            val i = Intent(context, OverlayService::class.java)
+                .setAction(ACTION_OPEN_SECTOR_MARKUP)
+                .putExtra(EXTRA_MARKUP_GROUP, group.name)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(i)
             } else {
@@ -169,6 +191,7 @@ class OverlayService : Service() {
     private var macroProgress: MacroProgress? = null
     private var presets: List<MacroPreset> = emptyList()
     private var selectedPresetId: String? = null
+    private var sectors: List<ScreenSector> = emptyList()
     private var userDraggedDot: Boolean = false
     private var currentPanelTab: PanelTab = PanelTab.AUTOCLICK
 
@@ -185,6 +208,14 @@ class OverlayService : Service() {
     private var stepPickerBar: View? = null
     private var stepPickerPresetId: String? = null
     private var stepPickerIsSwipe: Boolean = false
+
+    // Interactive in-game Sector Markup overlay (draggable UI zones + auto-calibration)
+    private var sectorMarkupView: SectorMarkupOverlayView? = null
+    private var sectorMarkupBar: View? = null
+    private var sectorMarkupReturnPill: View? = null
+    private var sectorMarkupGroup: SectorGroup = SectorGroup.HUD
+    private var sectorMarkupGroupButtons: Map<SectorGroup, TextView> = emptyMap()
+    private var sectorAutoBusy: Boolean = false
 
     // Settings panel
     private var panelView: View? = null
@@ -206,6 +237,7 @@ class OverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = ModulePrefs(this)
+        SectorStore.ensureLoaded(this)
         MacroStore.ensureLoaded(this)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         displayManager = getSystemService(DisplayManager::class.java)
@@ -287,6 +319,12 @@ class OverlayService : Service() {
                 updatePanelUi()
             }
         }
+        scope.launch {
+            SectorStore.sectors.collectLatest { list ->
+                sectors = list
+                sectorMarkupView?.setSectors(list.filter { it.group == sectorMarkupGroup })
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -314,6 +352,13 @@ class OverlayService : Service() {
                 if (presetId != null) {
                     startVisualStepPicker(presetId, isSwipe)
                 }
+            }
+            ACTION_OPEN_SECTOR_MARKUP -> {
+                showDotOverlay()
+                val groupName = intent.getStringExtra(EXTRA_MARKUP_GROUP)
+                val group = runCatching { SectorGroup.valueOf(groupName ?: SectorGroup.HUD.name) }
+                    .getOrDefault(SectorGroup.HUD)
+                openSectorMarkup(group)
             }
             ACTION_SHOW, null -> {
                 showDotOverlay()
@@ -417,6 +462,7 @@ class OverlayService : Service() {
         hideSettingsPanel()
         if (isTargetEditMode.get()) setTargetEditMode(false)
         closeVisualStepPicker()
+        closeSectorMarkup()
         Toast.makeText(this, "Запуск: ${preset.name}", Toast.LENGTH_SHORT).show()
         svc.startMacro(preset)
     }
@@ -429,6 +475,7 @@ class OverlayService : Service() {
     private fun hideOverlayCompletely() {
         hideSettingsPanel()
         closeVisualStepPicker()
+        closeSectorMarkup()
         if (isTargetEditMode.get()) setTargetEditMode(false)
         removeAllOverlayViews()
         _isOverlayHidden.value = true
@@ -572,6 +619,7 @@ class OverlayService : Service() {
                     dot.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     if (isTargetEditMode.get()) setTargetEditMode(false)
                     closeVisualStepPicker()
+                    closeSectorMarkup()
                     if (isSettingsPanelOpen.get()) hideSettingsPanel() else showSettingsPanel()
                 }
             }
@@ -762,7 +810,265 @@ class OverlayService : Service() {
         stepPickerBar = null
         stepPickerView = null
         stepPickerPresetId = null
+        if (sectorMarkupView == null) {
+            isTargetEditMode.set(false)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 2b. Interactive In-Game Sector Markup + Auto-Recognition
+    // ------------------------------------------------------------------
+
+    private fun openSectorMarkup(group: SectorGroup = sectorMarkupGroup) {
+        if (!Settings.canDrawOverlays(this)) return
+        hideSettingsPanel()
+        closeVisualStepPicker()
+        closeSectorMarkup()
+        if (isTargetEditMode.get()) setTargetEditMode(false)
+
+        sectorMarkupGroup = group
+        isTargetEditMode.set(true)
+
+        val screen = ScreenMetricsHelper.getScreenMetrics(this)
+        val markup = SectorMarkupOverlayView(this) { sectorId, newCx, newCy ->
+            SectorStore.updateSectorPosition(sectorId, newCx, newCy, markCalibrated = true)
+        }
+        markup.setSectors(SectorStore.getSectorsForGroup(group))
+
+        val markupLp = createOverlayLayoutParams(
+            width = screen.width,
+            height = screen.height,
+            touchable = true,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+
+        // Compact 2-row control bar at top-center (clear of corner HUD icons on every screen)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = roundedRect(colorBg, dp(14).toFloat(), colorBorder, dp(1))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+
+        val groupRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val groupBtns = LinkedHashMap<SectorGroup, TextView>()
+        SectorGroup.entries.forEachIndexed { idx, g ->
+            val btn = makeActionButton(g.title, colorNeutral, colorTextPrimary) {
+                sectorMarkupGroup = g
+                markup.setSectors(SectorStore.getSectorsForGroup(g))
+                updateSectorMarkupGroupTabs()
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(9), dp(5), dp(9), dp(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { if (idx > 0) marginStart = dp(4) }
+            }
+            groupBtns[g] = btn
+            groupRow.addView(btn)
+        }
+        sectorMarkupGroupButtons = groupBtns
+        bar.addView(groupRow)
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(5) }
+        }
+        actionRow.addView(
+            makeActionButton("✦ Авто", colorGold, colorOnGold) {
+                runAutoCalibrateCurrentGroup()
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+            },
+        )
+        actionRow.addView(
+            makeActionButton("В игру", colorNeutral, colorTextPrimary) {
+                pauseSectorMarkupToPlay()
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(5) }
+            },
+        )
+        actionRow.addView(
+            makeActionButton("↺", colorNeutral, colorGold) {
+                val metrics = ScreenMetricsHelper.getScreenMetrics(this@OverlayService)
+                SectorStore.autoAdaptForScreen(metrics, group = sectorMarkupGroup)
+                markup.setSectors(SectorStore.getSectorsForGroup(sectorMarkupGroup))
+                Toast.makeText(this@OverlayService, "Слой «${sectorMarkupGroup.title}» подогнан под экран", Toast.LENGTH_SHORT).show()
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(5) }
+            },
+        )
+        actionRow.addView(
+            makeActionButton("✓ Готово", colorGreen, Color.WHITE) {
+                closeSectorMarkup()
+                Toast.makeText(this@OverlayService, "Разметка сохранена", Toast.LENGTH_SHORT).show()
+            }.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(5) }
+            },
+        )
+        bar.addView(actionRow)
+
+        val barLp = createOverlayLayoutParams(
+            width = WindowManager.LayoutParams.WRAP_CONTENT,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            touchable = true,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(6)
+        }
+
+        sectorMarkupView = markup
+        sectorMarkupBar = bar
+        safeAddView(markup, markupLp)
+        safeAddView(bar, barLp)
+        updateSectorMarkupGroupTabs()
+        Toast.makeText(
+            this,
+            "Перетащите сектора на кнопки или нажмите «✦ Авто»",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun updateSectorMarkupGroupTabs() {
+        sectorMarkupGroupButtons.forEach { (g, btn) ->
+            val selected = g == sectorMarkupGroup
+            btn.background = roundedRect(if (selected) colorPurple else colorNeutral, dp(8).toFloat())
+            btn.setTextColor(if (selected) Color.WHITE else colorTextSecondary)
+        }
+    }
+
+    private fun pauseSectorMarkupToPlay() {
+        sectorMarkupBar?.let { safeRemoveView(it) }
+        sectorMarkupView?.let { safeRemoveView(it) }
+        sectorMarkupBar = null
+        sectorMarkupView = null
+        sectorMarkupGroupButtons = emptyMap()
         isTargetEditMode.set(false)
+
+        sectorMarkupReturnPill?.let { safeRemoveView(it) }
+        val pill = makeActionButton("⊞ Вернуть разметку (${sectorMarkupGroup.title})", colorPurple, Color.WHITE) {
+            openSectorMarkup(sectorMarkupGroup)
+        }.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = roundedRect(colorPurple, dp(16).toFloat(), colorPurpleBorder, dp(1))
+        }
+        val lp = createOverlayLayoutParams(
+            width = WindowManager.LayoutParams.WRAP_CONTENT,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            touchable = true,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(8)
+        }
+        sectorMarkupReturnPill = pill
+        safeAddView(pill, lp)
+    }
+
+    private fun runAutoCalibrateCurrentGroup() {
+        if (sectorAutoBusy) return
+        val svc = DialogSkipAccessibilityService.instance
+        if (svc == null) {
+            Toast.makeText(this, "Включите «Luxin Tap» в Спец. возможностях", Toast.LENGTH_LONG).show()
+            return
+        }
+        val activeGroup = sectorMarkupGroup
+        sectorAutoBusy = true
+
+        // Briefly hide markup so the screenshot sees the clean unobstructed game UI
+        sectorMarkupView?.visibility = View.INVISIBLE
+        sectorMarkupBar?.visibility = View.INVISIBLE
+        dotView?.visibility = View.INVISIBLE
+
+        scope.launch {
+            try {
+                delay(150L)
+                val (bmp, err) = kotlinx.coroutines.suspendCancellableCoroutine<Pair<android.graphics.Bitmap?, String?>> { cont ->
+                    svc.captureBitmapForCalibration { bitmap, error ->
+                        if (cont.isActive) cont.resumeWith(Result.success(bitmap to error))
+                    }
+                }
+                if (bmp == null) {
+                    Toast.makeText(this@OverlayService, err ?: "Не удалось распознать экран", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val summary = try {
+                    withContext(Dispatchers.Default) {
+                        ScreenSectorDetector.detectForGroup(bmp, activeGroup)
+                    }
+                } finally {
+                    bmp.recycle()
+                }
+                if (summary.detectedSectors.isNotEmpty()) {
+                    SectorStore.applyBatchUpdates(summary.detectedSectors, markCalibrated = true)
+                }
+                if (summary.measuredLeftInsetPct != null || summary.measuredRightInsetPct != null) {
+                    val metrics = ScreenMetricsHelper.getScreenMetrics(this@OverlayService)
+                    SectorStore.propagateMeasuredInset(
+                        measuredLeftInsetPct = summary.measuredLeftInsetPct,
+                        measuredRightInsetPct = summary.measuredRightInsetPct,
+                        screenWidth = metrics.width,
+                        screenHeight = metrics.height,
+                    )
+                }
+                sectorMarkupView?.setSectors(SectorStore.getSectorsForGroup(activeGroup))
+
+                val msg = if (summary.detectedNames.isNotEmpty()) {
+                    "Найдено (${summary.detectedNames.size}): ${summary.detectedNames.joinToString(", ")}"
+                } else if (summary.measuredLeftInsetPct != null || summary.measuredRightInsetPct != null) {
+                    "Отступы экрана определены — проверьте расположение секторов"
+                } else {
+                    "Кнопки слоя «${activeGroup.title}» не найдены — откройте нужный экран или перетащите вручную"
+                }
+                DiagnosticLogStore.log("SECTOR", "Auto-calibrate ${activeGroup.name}: $msg (${"%.1f".format(summary.elapsedMs)}ms)")
+                Toast.makeText(this@OverlayService, msg, Toast.LENGTH_LONG).show()
+            } finally {
+                sectorMarkupView?.visibility = View.VISIBLE
+                sectorMarkupBar?.visibility = View.VISIBLE
+                dotView?.visibility = View.VISIBLE
+                sectorAutoBusy = false
+            }
+        }
+    }
+
+    private fun closeSectorMarkup() {
+        sectorMarkupBar?.let { safeRemoveView(it) }
+        sectorMarkupView?.let { safeRemoveView(it) }
+        sectorMarkupReturnPill?.let { safeRemoveView(it) }
+        sectorMarkupBar = null
+        sectorMarkupView = null
+        sectorMarkupReturnPill = null
+        sectorMarkupGroupButtons = emptyMap()
+        if (stepPickerView == null) {
+            isTargetEditMode.set(false)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -771,7 +1077,7 @@ class OverlayService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun syncTargetMarker() {
-        val editing = isTargetEditMode.get() && stepPickerView == null
+        val editing = isTargetEditMode.get() && stepPickerView == null && sectorMarkupView == null
         val overlayVisible = !_isOverlayHidden.value
         val shouldShow = Settings.canDrawOverlays(this) && (editing || (overlayVisible && currentSettings.showTargetMarker))
         if (!shouldShow) {
@@ -1217,6 +1523,16 @@ class OverlayService : Service() {
         )
         quickAddCard.addView(addRow)
         quickAddCard.addView(
+            makeActionButton("⊞ Разметка секторов в игре", colorGold, colorOnGold) {
+                openSectorMarkup(SectorGroup.HUD)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            },
+        )
+        quickAddCard.addView(
             makeActionButton("Редактор пресетов", colorCard, colorTextPrimary) {
                 openMainApp(openPresetsTab = true)
             }.apply {
@@ -1491,6 +1807,10 @@ class OverlayService : Service() {
             }
         }
         syncTargetMarker()
+        if (sectorMarkupView != null) {
+            val activeGroup = sectorMarkupGroup
+            openSectorMarkup(activeGroup)
+        }
         if (panelView != null) {
             hideSettingsPanel()
             showSettingsPanel()
@@ -1500,6 +1820,7 @@ class OverlayService : Service() {
     private fun removeAllOverlayViews() {
         hideSettingsPanel()
         closeVisualStepPicker()
+        closeSectorMarkup()
         removeTargetMarker()
         dotView?.let { safeRemoveView(it) }
         dotView = null
@@ -1849,6 +2170,224 @@ class OverlayService : Service() {
                 y1Pct = pctY
             }
             invalidate()
+        }
+    }
+
+    /**
+     * Full-screen interactive sector markup canvas displayed directly over the live game.
+     * Shows draggable labeled boxes/circles for the active [SectorGroup] so users can visually
+     * align or auto-calibrate every button on their phone.
+     */
+    private inner class SectorMarkupOverlayView(
+        context: Context,
+        private val onCommitPosition: (sectorId: String, cx: Float, cy: Float) -> Unit,
+    ) : View(context) {
+
+        private var items: MutableList<ScreenSector> = mutableListOf()
+        private var draggingIndex: Int = -1
+        private var dragOffsetX: Float = 0f
+        private var dragOffsetY: Float = 0f
+
+        private val scrimPaint = Paint().apply { color = Color.parseColor("#2B000000") }
+        private val boxFillDefault = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#38D3BC8E")
+            style = Paint.Style.FILL
+        }
+        private val boxFillCalibrated = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#3866BB6A")
+            style = Paint.Style.FILL
+        }
+        private val boxFillActive = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#557E57C2")
+            style = Paint.Style.FILL
+        }
+        private val strokeDefault = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = colorGold
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+        }
+        private val strokeCalibrated = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FF66BB6A")
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+        }
+        private val strokeActive = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3).toFloat()
+        }
+        private val dashedStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FF4DD0E1")
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            pathEffect = DashPathEffect(floatArrayOf(dp(8).toFloat(), dp(5).toFloat()), 0f)
+        }
+        private val centerDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        private val labelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC18171E")
+            style = Paint.Style.FILL
+        }
+        private val labelTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dp(11).toFloat()
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        private val coordTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = colorGold
+            textSize = dp(10).toFloat()
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+        private val tmpRect = RectF()
+
+        fun setSectors(list: List<ScreenSector>) {
+            items = list.toMutableList()
+            draggingIndex = -1
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
+
+            val wF = width.toFloat().coerceAtLeast(1f)
+            val hF = height.toFloat().coerceAtLeast(1f)
+            val corner = dp(10).toFloat()
+
+            items.forEachIndexed { idx, sector ->
+                val isDragging = idx == draggingIndex
+                val cx = sector.cx * wF
+                val cy = sector.cy * hF
+                val halfW = (sector.w * wF) / 2f
+                val halfH = (sector.h * hF) / 2f
+
+                val fill = when {
+                    isDragging -> boxFillActive
+                    sector.calibrated -> boxFillCalibrated
+                    else -> boxFillDefault
+                }
+                val stroke = when {
+                    isDragging -> strokeActive
+                    sector.style == SectorVisualStyle.PINCH_ZONE -> dashedStroke
+                    sector.calibrated -> strokeCalibrated
+                    else -> strokeDefault
+                }
+
+                when (sector.style) {
+                    SectorVisualStyle.JOYSTICK -> {
+                        val radius = min(halfW, halfH).coerceAtLeast(dp(36).toFloat())
+                        canvas.drawCircle(cx, cy, radius, fill)
+                        canvas.drawCircle(cx, cy, radius, stroke)
+                        // Directional cross inside joystick
+                        canvas.drawLine(cx - radius * 0.45f, cy, cx + radius * 0.45f, cy, stroke)
+                        canvas.drawLine(cx, cy - radius * 0.45f, cx, cy + radius * 0.45f, stroke)
+                        canvas.drawCircle(cx, cy, dp(5).toFloat(), centerDotPaint)
+                    }
+                    SectorVisualStyle.PINCH_ZONE -> {
+                        tmpRect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+                        canvas.drawRoundRect(tmpRect, corner, corner, fill)
+                        canvas.drawRoundRect(tmpRect, corner, corner, stroke)
+                        // Diagonal pinch-out arrows (top-left & bottom-right)
+                        val spanX = halfW * 0.65f
+                        val spanY = halfH * 0.50f
+                        canvas.drawLine(cx - spanX * 0.25f, cy - spanY * 0.25f, cx - spanX, cy - spanY, strokeDefault)
+                        canvas.drawLine(cx + spanX * 0.25f, cy + spanY * 0.25f, cx + spanX, cy + spanY, strokeDefault)
+                        canvas.drawCircle(cx - spanX, cy - spanY, dp(5).toFloat(), centerDotPaint)
+                        canvas.drawCircle(cx + spanX, cy + spanY, dp(5).toFloat(), centerDotPaint)
+                    }
+                    SectorVisualStyle.BOX -> {
+                        tmpRect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+                        canvas.drawRoundRect(tmpRect, corner, corner, fill)
+                        canvas.drawRoundRect(tmpRect, corner, corner, stroke)
+                        canvas.drawCircle(cx, cy, dp(3).toFloat(), centerDotPaint)
+                    }
+                }
+
+                // Crisp readable pill label
+                val tag = if (sector.calibrated) "✓ ${sector.name}" else sector.name
+                val textW = labelTextPaint.measureText(tag)
+                val padX = dp(7).toFloat()
+                val pillH = dp(18).toFloat()
+                val labelY = if (sector.style == SectorVisualStyle.PINCH_ZONE) {
+                    cy
+                } else {
+                    (cy - halfH - dp(10)).coerceAtLeast(pillH + dp(4))
+                }
+                tmpRect.set(cx - textW / 2f - padX, labelY - pillH / 2f, cx + textW / 2f + padX, labelY + pillH / 2f)
+                canvas.drawRoundRect(tmpRect, dp(6).toFloat(), dp(6).toFloat(), labelBgPaint)
+                canvas.drawText(tag, cx, labelY + dp(4), labelTextPaint)
+
+                if (isDragging) {
+                    val coords = "${(sector.cx * 100).roundToInt()}%, ${(sector.cy * 100).roundToInt()}%"
+                    canvas.drawText(coords, cx, labelY - pillH / 2f - dp(4), coordTextPaint)
+                }
+            }
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (width <= 0 || height <= 0 || items.isEmpty()) return false
+            val tx = event.x
+            val ty = event.y
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // Prefer a sector whose bounding box contains the touch; otherwise pick nearest within generous radius
+                    var hitIdx = -1
+                    var bestDist = Double.MAX_VALUE
+                    items.forEachIndexed { idx, s ->
+                        val cx = s.cx * width
+                        val cy = s.cy * height
+                        val hw = (s.w * width) / 2f + dp(14)
+                        val hh = (s.h * height) / 2f + dp(14)
+                        val dist = kotlin.math.hypot((tx - cx).toDouble(), (ty - cy).toDouble())
+                        val inside = abs(tx - cx) <= hw && abs(ty - cy) <= hh
+                        if (inside && dist < bestDist) {
+                            bestDist = dist
+                            hitIdx = idx
+                        }
+                    }
+                    if (hitIdx < 0) {
+                        items.forEachIndexed { idx, s ->
+                            val dist = kotlin.math.hypot((tx - s.cx * width).toDouble(), (ty - s.cy * height).toDouble())
+                            if (dist < dp(72) && dist < bestDist) {
+                                bestDist = dist
+                                hitIdx = idx
+                            }
+                        }
+                    }
+                    if (hitIdx >= 0) {
+                        draggingIndex = hitIdx
+                        dragOffsetX = tx - items[hitIdx].cx * width
+                        dragOffsetY = ty - items[hitIdx].cy * height
+                        invalidate()
+                        return true
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (draggingIndex in items.indices) {
+                        val newCx = ((tx - dragOffsetX) / width).coerceIn(0.02f, 0.98f)
+                        val newCy = ((ty - dragOffsetY) / height).coerceIn(0.02f, 0.98f)
+                        items[draggingIndex] = items[draggingIndex].copy(cx = newCx, cy = newCy, calibrated = true)
+                        invalidate()
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (draggingIndex in items.indices) {
+                        val moved = items[draggingIndex]
+                        onCommitPosition(moved.id, moved.cx, moved.cy)
+                        draggingIndex = -1
+                        invalidate()
+                        return true
+                    }
+                }
+            }
+            return super.onTouchEvent(event)
         }
     }
 

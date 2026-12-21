@@ -2,14 +2,18 @@ package io.github.d3tal.luxin.dialogskip
 
 import io.github.d3tal.luxin.dialogskip.diagnostics.ScreenMetrics
 import io.github.d3tal.luxin.dialogskip.macro.DefaultPresets
+import io.github.d3tal.luxin.dialogskip.macro.DefaultSectors
 import io.github.d3tal.luxin.dialogskip.macro.MacroGesturePlanner
 import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.SectorGroup
+import io.github.d3tal.luxin.dialogskip.macro.SectorStore
 import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import io.github.d3tal.luxin.dialogskip.vision.DialogueHudDetector
+import io.github.d3tal.luxin.dialogskip.vision.ScreenSectorDetector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -276,11 +280,12 @@ class DialogSkipEngineTest {
         assertEquals(31, preset.steps.size)
         assertTrue(preset.steps.any { it.type == StepType.TAP })
 
-        // Step 4 must be the map zoom slider swipe UP on the left side
+        // Step 4 must be a 2-finger PINCH zoom linked to the map zoom sector
         val zoomStep = preset.steps[3]
-        assertEquals(StepType.SWIPE, zoomStep.type)
-        assertTrue("Map zoom must swipe UP (y2 < y1)", zoomStep.y2 < zoomStep.y1)
-        assertEquals(0.054f, zoomStep.x1, 0.005f)
+        assertEquals(StepType.PINCH, zoomStep.type)
+        assertTrue("Map pinch must zoom IN (y2 > x2)", zoomStep.y2 > zoomStep.x2)
+        assertEquals(DefaultSectors.MAP_ZOOM_AREA, zoomStep.sectorId)
+        assertEquals(2, zoomStep.repeatCount)
 
         // Step 8 (Walk 1) has simultaneous Jump overlay tap + left veer segment (5200ms total)
         val walk1 = preset.steps[7]
@@ -326,13 +331,13 @@ class DialogSkipEngineTest {
     fun gesturePlannerProducesContiguousMultiTouchSlicesForWalksAndZoom() {
         val preset = DefaultPresets.dailyRoutePreset()
 
-        // 1. Map zoom slider swipe + short end hold
-        val zoomSlices = MacroGesturePlanner.buildSlices(preset.steps[3], 2340, 1080)
-        assertEquals(2, zoomSlices.size)
-        assertEquals(0, zoomSlices.first().startMs)
-        assertEquals(400, zoomSlices.last().endMs)
-        assertFalse(zoomSlices[0].isHold)
-        assertTrue(zoomSlices[1].isHold)
+        // 1. Camera turn swipe + short end hold (step 14)
+        val camSlices = MacroGesturePlanner.buildSlices(preset.steps[13], 2340, 1080)
+        assertEquals(2, camSlices.size)
+        assertEquals(0, camSlices.first().startMs)
+        assertEquals(420, camSlices.last().endMs)
+        assertFalse(camSlices[0].isHold)
+        assertTrue(camSlices[1].isHold)
 
         // 2. Walk 1 (5200ms) with simultaneous Jump at 2700ms
         val w1Slices = MacroGesturePlanner.buildSlices(preset.steps[7], 2340, 1080)
@@ -392,6 +397,94 @@ class DialogSkipEngineTest {
         assertEquals(31, migrated.presets[0].steps.size)
         assertEquals("Мой пресет", migrated.presets[1].name)
         assertEquals(1, migrated.presets[1].steps.size)
+    }
+
+    @Test
+    fun sectorsAdaptAcrossAspectRatiosCutoutsAndResolveMacroSteps() {
+        val refs = DefaultSectors.referenceSectors()
+        assertEquals(22, refs.size)
+
+        // 16:9 (1920x1080) has narrower aspect ratio than 19.5:9 -> CENTER-anchored right options shift further right
+        val choiceRef = refs.first { it.id == DefaultSectors.UI_CHOICE_1 }
+        val choice16by9 = DefaultSectors.adaptForDisplay(choiceRef, 1920, 1080, 0, 0)
+        assertTrue("16:9 choice X (${choice16by9.cx}) should exceed 19.5:9 (${choiceRef.cx})", choice16by9.cx > choiceRef.cx + 0.03f)
+
+        // Left punch-hole inset pushes LEFT-anchored minimap rightwards compared to zero cutout
+        val minimapRef = refs.first { it.id == DefaultSectors.HUD_MINIMAP }
+        val mapNoNotch = DefaultSectors.adaptForDisplay(minimapRef, 2340, 1080, 0, 90)
+        val mapLeftNotch = DefaultSectors.adaptForDisplay(minimapRef, 2340, 1080, 110, 0)
+        assertTrue("Left notch should shift minimap right", mapLeftNotch.cx > mapNoNotch.cx + 0.02f)
+
+        // SectorStore JSON round-trip
+        val json = SectorStore.serializeStorageJson(refs)
+        val restored = SectorStore.parseStorageJson(json)
+        assertEquals(refs.size, restored.size)
+        assertEquals(DefaultSectors.HUD_JOYSTICK, restored[1].id)
+
+        // Live resolution shifts joystick start, end, extraSegments, AND overlay tap
+        val preset = DefaultPresets.dailyRoutePreset()
+        val walk1 = preset.steps[7]
+        val customJoystick = refs.first { it.id == DefaultSectors.HUD_JOYSTICK }.copy(cx = 0.180f, cy = 0.740f)
+        val customJump = refs.first { it.id == DefaultSectors.HUD_JUMP }.copy(cx = 0.910f, cy = 0.650f)
+        val resolved = walk1.resolveWithSectors { id ->
+            when (id) {
+                DefaultSectors.HUD_JOYSTICK -> customJoystick
+                DefaultSectors.HUD_JUMP -> customJump
+                else -> null
+            }
+        }
+        assertEquals(0.180f, resolved.x1, 0.001f)
+        assertEquals(0.740f, resolved.y1, 0.001f)
+        assertEquals(0.180f, resolved.x2, 0.001f)
+        assertEquals(0.610f, resolved.y2, 0.001f) // shifted up by -0.030 along with joystick
+        assertEquals(0.115f, resolved.extraSegments.first().x, 0.001f) // 0.080 + 0.035
+        assertEquals(0.910f, resolved.overlayTaps.first().x, 0.001f)
+        assertEquals(0.650f, resolved.overlayTaps.first().y, 0.001f)
+    }
+
+    @Test
+    fun screenSectorDetectorFindsCloseButtonCreamButtonsAndZoomBar() {
+        val w = 1560
+        val h = 720
+        val pixels = IntArray(w * h) { 0xFF28313E.toInt() }
+
+        // Draw top-right white circle Close `X` at (92%, 6.5%)
+        val closeCx = (w * 0.920f).roundToInt()
+        val closeCy = (h * 0.065f).roundToInt()
+        drawCircleButton(pixels, w, h, cx = closeCx, cy = closeCy, r = 15, playTriangle = false)
+
+        // Draw cream `Создать` pill at bottom-right (86%, 93%)
+        val pillX0 = (w * 0.80f).roundToInt()
+        val pillX1 = (w * 0.92f).roundToInt()
+        val pillY0 = (h * 0.905f).roundToInt()
+        val pillY1 = (h * 0.955f).roundToInt()
+        for (y in pillY0..pillY1) {
+            for (x in pillX0..pillX1) {
+                pixels[y * w + x] = 0xFFECE5D8.toInt()
+            }
+        }
+
+        val menuRes = ScreenSectorDetector.detectFromPixels(pixels, w, h, SectorGroup.MENU)
+        assertNotNull("Expected ui_close match", menuRes.detectedSectors[DefaultSectors.UI_CLOSE])
+        assertNotNull("Expected ui_primary_btn match", menuRes.detectedSectors[DefaultSectors.UI_PRIMARY_BTN])
+        assertEquals(0.920f, menuRes.detectedSectors[DefaultSectors.UI_CLOSE]!!.first, 0.015f)
+        assertEquals(0.860f, menuRes.detectedSectors[DefaultSectors.UI_PRIMARY_BTN]!!.first, 0.015f)
+        assertNotNull("Expected measured right inset", menuRes.measuredRightInsetPct)
+
+        // Draw left vertical zoom bar (+ at 37%, dark track 45..60%, - at 68%) at X = 5.4%
+        val barX = (w * 0.054f).roundToInt()
+        for (y in (h * 0.44f).toInt()..(h * 0.62f).toInt()) {
+            for (dx in -2..2) pixels[y * w + barX + dx] = 0xFF14181F.toInt()
+        }
+        for (y in (h * 0.355f).toInt()..(h * 0.385f).toInt()) {
+            for (dx in -4..4) pixels[y * w + barX + dx] = 0xFFF2F0EA.toInt()
+        }
+        for (y in (h * 0.665f).toInt()..(h * 0.695f).toInt()) {
+            for (dx in -4..4) pixels[y * w + barX + dx] = 0xFFF2F0EA.toInt()
+        }
+        val mapRes = ScreenSectorDetector.detectFromPixels(pixels, w, h, SectorGroup.MAP)
+        assertNotNull("Expected measured left inset from zoom bar", mapRes.measuredLeftInsetPct)
+        assertEquals(0.035f, mapRes.measuredLeftInsetPct!!, 0.015f)
     }
 
     private fun drawInvertedChevron(

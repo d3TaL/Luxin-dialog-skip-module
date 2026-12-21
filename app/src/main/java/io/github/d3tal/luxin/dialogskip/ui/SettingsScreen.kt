@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
+import io.github.d3tal.luxin.dialogskip.macro.ScreenSector
 import io.github.d3tal.luxin.dialogskip.service.DialogSkipAccessibilityService.EngineState
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
 import kotlinx.coroutines.launch
@@ -85,6 +86,7 @@ fun SettingsScreen(
     overlayRunning: Boolean,
     presets: List<MacroPreset>,
     selectedPresetId: String?,
+    sectors: List<ScreenSector>,
     macroProgress: MacroProgress?,
     onOpenA11ySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
@@ -93,6 +95,8 @@ fun SettingsScreen(
     onRunPreset: (MacroPreset) -> Unit,
     onStopPreset: () -> Unit,
     onLaunchStepPicker: (presetId: String, isSwipe: Boolean) -> Unit,
+    onLaunchSectorMarkup: () -> Unit,
+    onAutoAdaptSectors: () -> Unit,
     onCopyPresetJson: (MacroPreset) -> Unit,
     onImportPresetJson: () -> Unit,
     onExportLogs: () -> Unit,
@@ -150,12 +154,15 @@ fun SettingsScreen(
                     PresetsTabContent(
                         presets = presets,
                         selectedPresetId = selectedPresetId,
+                        sectors = sectors,
                         a11yConnected = a11yConnected,
                         overlayPermGranted = overlayPermGranted,
                         macroProgress = macroProgress,
                         onRunPreset = onRunPreset,
                         onStopPreset = onStopPreset,
                         onLaunchStepPicker = onLaunchStepPicker,
+                        onLaunchSectorMarkup = onLaunchSectorMarkup,
+                        onAutoAdaptSectors = onAutoAdaptSectors,
                         onCopyPresetJson = onCopyPresetJson,
                         onImportPresetJson = onImportPresetJson,
                     )

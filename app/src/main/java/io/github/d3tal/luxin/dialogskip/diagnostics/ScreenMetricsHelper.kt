@@ -12,8 +12,15 @@ data class ScreenMetrics(
     val rotation: Int,
     val density: Float,
     val source: String,
+    val safeInsetLeft: Int = 0,
+    val safeInsetRight: Int = 0,
 ) {
     val isLandscape: Boolean get() = width > height
+
+    val aspectRatio: Float get() = width.toFloat() / height.coerceAtLeast(1).toFloat()
+
+    val safeInsetLeftPercent: Float get() = safeInsetLeft.toFloat() / width.coerceAtLeast(1).toFloat()
+    val safeInsetRightPercent: Float get() = safeInsetRight.toFloat() / width.coerceAtLeast(1).toFloat()
 
     val rotationDegrees: Int
         get() = when (rotation) {
@@ -31,11 +38,12 @@ data class ScreenMetrics(
         return x to y
     }
 
-    fun summary(): String = "${width}x${height} rot=${rotationDegrees}° src=$source"
+    fun summary(): String =
+        "${width}x${height} rot=${rotationDegrees}° inset=(${safeInsetLeft},${safeInsetRight}) src=$source"
 }
 
 /**
- * Resolves full physical screen dimensions in the current display orientation.
+ * Resolves full physical screen dimensions and display cutout insets in the current orientation.
  * Avoids stale portrait Service.resources.displayMetrics when games run in landscape.
  */
 object ScreenMetricsHelper {
@@ -50,14 +58,18 @@ object ScreenMetricsHelper {
             try {
                 val displayContext = context.createDisplayContext(display)
                 val wm = displayContext.getSystemService(WindowManager::class.java)
-                val bounds = wm?.maximumWindowMetrics?.bounds
+                val metrics = wm?.maximumWindowMetrics
+                val bounds = metrics?.bounds
                 if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    val cutout = runCatching { metrics.windowInsets.displayCutout }.getOrNull()
                     return ScreenMetrics(
                         width = bounds.width(),
                         height = bounds.height(),
                         rotation = rotation,
                         density = displayContext.resources.displayMetrics.density,
                         source = "maxWindowMetrics",
+                        safeInsetLeft = cutout?.safeInsetLeft ?: 0,
+                        safeInsetRight = cutout?.safeInsetRight ?: 0,
                     )
                 }
             } catch (_: Throwable) {
@@ -66,14 +78,18 @@ object ScreenMetricsHelper {
 
             try {
                 val wm = context.getSystemService(WindowManager::class.java)
-                val bounds = wm?.maximumWindowMetrics?.bounds
+                val metrics = wm?.maximumWindowMetrics
+                val bounds = metrics?.bounds
                 if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    val cutout = runCatching { metrics.windowInsets.displayCutout }.getOrNull()
                     return ScreenMetrics(
                         width = bounds.width(),
                         height = bounds.height(),
                         rotation = rotation,
                         density = density,
                         source = "wmMaxMetrics",
+                        safeInsetLeft = cutout?.safeInsetLeft ?: 0,
+                        safeInsetRight = cutout?.safeInsetRight ?: 0,
                     )
                 }
             } catch (_: Throwable) {

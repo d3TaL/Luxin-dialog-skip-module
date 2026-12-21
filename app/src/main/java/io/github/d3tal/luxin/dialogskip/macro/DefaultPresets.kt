@@ -1,20 +1,21 @@
 package io.github.d3tal.luxin.dialogskip.macro
 
 /**
- * Built-in starter preset calibrated frame-by-frame against the 60fps 2340x1080 recording
- * (strictly relative coordinates 0.02..0.98 and exact PTS-verified timings).
+ * Built-in starter preset calibrated frame-by-frame against the 60fps 2340x1080 recording.
+ * Every step links to a named UI sector from [DefaultSectors] so phone-adaptive scaling,
+ * auto-recognition, and in-game sector dragging update the entire route automatically.
  */
 object DefaultPresets {
 
     const val DAILY_ROUTE_ID = "preset_daily_route_v1"
-    const val DAILY_ROUTE_VERSION = 2
+    const val DAILY_ROUTE_VERSION = 3
 
     fun dailyRoutePreset(): MacroPreset = MacroPreset(
         id = DAILY_ROUTE_ID,
         name = "Ежедневный маршрут",
         repeatRuns = 1,
         steps = listOf(
-            // 1. Map -> Region list -> Mondstadt -> Zoom slider swipe UP -> Lower waypoint -> Teleport
+            // 1. Map -> Region list -> Mondstadt -> 2-finger PINCH zoom in -> Lower waypoint -> Teleport
             MacroStep(
                 id = "dr_01",
                 label = "Открыть карту",
@@ -23,6 +24,7 @@ object DefaultPresets {
                 y1 = 0.140f,
                 durationMs = 45,
                 delayAfterMs = 850,
+                sectorId = DefaultSectors.HUD_MINIMAP,
             ),
             MacroStep(
                 id = "dr_02",
@@ -32,6 +34,7 @@ object DefaultPresets {
                 y1 = 0.920f,
                 durationMs = 45,
                 delayAfterMs = 850,
+                sectorId = DefaultSectors.MAP_REGIONS,
             ),
             MacroStep(
                 id = "dr_03",
@@ -40,19 +43,21 @@ object DefaultPresets {
                 x1 = 0.700f,
                 y1 = 0.210f,
                 durationMs = 45,
-                delayAfterMs = 800,
+                delayAfterMs = 850,
+                sectorId = DefaultSectors.MAP_REGION_TARGET,
             ),
             MacroStep(
                 id = "dr_04",
-                label = "Приблизить карту свайпом",
-                type = StepType.SWIPE,
-                x1 = 0.054f,
-                y1 = 0.600f,
-                x2 = 0.054f,
-                y2 = 0.415f,
-                durationMs = 320,
-                holdEndMs = 80,
-                delayAfterMs = 750,
+                label = "Приблизить карту (зум 2 пальцами)",
+                type = StepType.PINCH,
+                x1 = 0.500f,
+                y1 = 0.500f,
+                x2 = 0.065f,
+                y2 = 0.250f,
+                durationMs = 420,
+                delayAfterMs = 550,
+                repeatCount = 2,
+                sectorId = DefaultSectors.MAP_ZOOM_AREA,
             ),
             MacroStep(
                 id = "dr_05",
@@ -62,6 +67,7 @@ object DefaultPresets {
                 y1 = 0.720f,
                 durationMs = 45,
                 delayAfterMs = 750,
+                sectorId = DefaultSectors.MAP_WAYPOINT,
             ),
             MacroStep(
                 id = "dr_06",
@@ -71,6 +77,7 @@ object DefaultPresets {
                 y1 = 0.735f,
                 durationMs = 45,
                 delayAfterMs = 750,
+                sectorId = DefaultSectors.MAP_WAYPOINT_ROW,
             ),
             MacroStep(
                 id = "dr_07",
@@ -80,10 +87,10 @@ object DefaultPresets {
                 y1 = 0.920f,
                 durationMs = 45,
                 delayAfterMs = 4600,
+                sectorId = DefaultSectors.MAP_TELEPORT_BTN,
             ),
 
             // 2. Continuous run from waypoint -> jump over railing -> veer left to Alchemy bench
-            // Video: 15.12s -> 20.35s (5.20s), simultaneous Jump tap at 17.90s (+2.70s)
             MacroStep(
                 id = "dr_08",
                 label = "Бежать к верстаку (с прыжком)",
@@ -95,11 +102,18 @@ object DefaultPresets {
                 durationMs = 120,
                 holdEndMs = 4380,
                 delayAfterMs = 650,
+                sectorId = DefaultSectors.HUD_JOYSTICK,
                 extraSegments = listOf(
                     PathSegment(x = 0.080f, y = 0.710f, moveMs = 150, holdMs = 550),
                 ),
                 overlayTaps = listOf(
-                    OverlayTap(atMs = 2700, x = 0.895f, y = 0.675f, durationMs = 60),
+                    OverlayTap(
+                        atMs = 2700,
+                        x = 0.895f,
+                        y = 0.675f,
+                        durationMs = 60,
+                        sectorId = DefaultSectors.HUD_JUMP,
+                    ),
                 ),
             ),
 
@@ -112,24 +126,27 @@ object DefaultPresets {
                 y1 = 0.515f,
                 durationMs = 45,
                 delayAfterMs = 2050,
+                sectorId = DefaultSectors.HUD_INTERACT,
             ),
             MacroStep(
                 id = "dr_10",
                 label = "Пропустить реплику верстака",
                 type = StepType.TAP,
-                x1 = 0.740f,
-                y1 = 0.850f,
+                x1 = 0.725f,
+                y1 = 0.845f,
                 durationMs = 45,
                 delayAfterMs = 1200,
+                sectorId = DefaultSectors.UI_DIALOG_TAP,
             ),
             MacroStep(
                 id = "dr_11",
                 label = "Создать",
                 type = StepType.TAP,
-                x1 = 0.855f,
-                y1 = 0.925f,
+                x1 = 0.860f,
+                y1 = 0.930f,
                 durationMs = 45,
                 delayAfterMs = 1800,
+                sectorId = DefaultSectors.UI_PRIMARY_BTN,
             ),
             MacroStep(
                 id = "dr_12",
@@ -139,6 +156,7 @@ object DefaultPresets {
                 y1 = 0.895f,
                 durationMs = 45,
                 delayAfterMs = 950,
+                sectorId = DefaultSectors.UI_CONFIRM,
             ),
             MacroStep(
                 id = "dr_13",
@@ -148,10 +166,10 @@ object DefaultPresets {
                 y1 = 0.065f,
                 durationMs = 45,
                 delayAfterMs = 2350,
+                sectorId = DefaultSectors.UI_CLOSE,
             ),
 
             // 4. Turn camera toward plaza & run/sprint to Katheryne
-            // Video: cam swipe 32.60s->33.02s, run 33.32s->40.95s (7.63s) with Dashes at +1.50s and +5.80s
             MacroStep(
                 id = "dr_14",
                 label = "Повернуть камеру к площади",
@@ -175,6 +193,7 @@ object DefaultPresets {
                 durationMs = 120,
                 holdEndMs = 3280,
                 delayAfterMs = 500,
+                sectorId = DefaultSectors.HUD_JOYSTICK,
                 extraSegments = listOf(
                     PathSegment(x = 0.165f, y = 0.650f, moveMs = 150, holdMs = 500),
                     PathSegment(x = 0.185f, y = 0.670f, moveMs = 150, holdMs = 1750),
@@ -182,8 +201,20 @@ object DefaultPresets {
                     PathSegment(x = 0.150f, y = 0.650f, moveMs = 100, holdMs = 580),
                 ),
                 overlayTaps = listOf(
-                    OverlayTap(atMs = 1500, x = 0.875f, y = 0.825f, durationMs = 65),
-                    OverlayTap(atMs = 5800, x = 0.875f, y = 0.825f, durationMs = 65),
+                    OverlayTap(
+                        atMs = 1500,
+                        x = 0.875f,
+                        y = 0.825f,
+                        durationMs = 65,
+                        sectorId = DefaultSectors.HUD_DASH,
+                    ),
+                    OverlayTap(
+                        atMs = 5800,
+                        x = 0.875f,
+                        y = 0.825f,
+                        durationMs = 65,
+                        sectorId = DefaultSectors.HUD_DASH,
+                    ),
                 ),
             ),
 
@@ -192,19 +223,21 @@ object DefaultPresets {
                 id = "dr_16",
                 label = "Взаимодействие у стойки",
                 type = StepType.TAP,
-                x1 = 0.655f,
+                x1 = 0.658f,
                 y1 = 0.515f,
                 durationMs = 45,
                 delayAfterMs = 1600,
+                sectorId = DefaultSectors.HUD_INTERACT,
             ),
             MacroStep(
                 id = "dr_17",
                 label = "Пропустить приветствие",
                 type = StepType.TAP,
-                x1 = 0.720f,
-                y1 = 0.840f,
+                x1 = 0.725f,
+                y1 = 0.845f,
                 durationMs = 45,
                 delayAfterMs = 1250,
+                sectorId = DefaultSectors.UI_DIALOG_TAP,
             ),
             MacroStep(
                 id = "dr_18",
@@ -214,6 +247,7 @@ object DefaultPresets {
                 y1 = 0.225f,
                 durationMs = 45,
                 delayAfterMs = 1000,
+                sectorId = DefaultSectors.UI_CHOICE_1,
             ),
             MacroStep(
                 id = "dr_19",
@@ -223,24 +257,27 @@ object DefaultPresets {
                 y1 = 0.745f,
                 durationMs = 45,
                 delayAfterMs = 1550,
+                sectorId = DefaultSectors.UI_POPUP_OK,
             ),
             MacroStep(
                 id = "dr_20",
                 label = "Пропустить реплику награды",
                 type = StepType.TAP,
-                x1 = 0.720f,
-                y1 = 0.840f,
+                x1 = 0.725f,
+                y1 = 0.845f,
                 durationMs = 45,
                 delayAfterMs = 1900,
+                sectorId = DefaultSectors.UI_DIALOG_TAP,
             ),
             MacroStep(
                 id = "dr_21",
                 label = "Закрыть окно награды",
                 type = StepType.TAP,
-                x1 = 0.730f,
-                y1 = 0.870f,
+                x1 = 0.725f,
+                y1 = 0.845f,
                 durationMs = 45,
                 delayAfterMs = 950,
+                sectorId = DefaultSectors.UI_DIALOG_TAP,
             ),
 
             // 6. Claim & re-dispatch Expeditions
@@ -248,19 +285,21 @@ object DefaultPresets {
                 id = "dr_22",
                 label = "Снова открыть стойку",
                 type = StepType.TAP,
-                x1 = 0.655f,
+                x1 = 0.658f,
                 y1 = 0.515f,
                 durationMs = 45,
                 delayAfterMs = 1450,
+                sectorId = DefaultSectors.HUD_INTERACT,
             ),
             MacroStep(
                 id = "dr_23",
                 label = "Пропустить приветствие",
                 type = StepType.TAP,
-                x1 = 0.720f,
-                y1 = 0.840f,
+                x1 = 0.725f,
+                y1 = 0.845f,
                 durationMs = 45,
                 delayAfterMs = 1200,
+                sectorId = DefaultSectors.UI_DIALOG_TAP,
             ),
             MacroStep(
                 id = "dr_24",
@@ -270,6 +309,7 @@ object DefaultPresets {
                 y1 = 0.355f,
                 durationMs = 45,
                 delayAfterMs = 1100,
+                sectorId = DefaultSectors.UI_CHOICE_3,
             ),
             MacroStep(
                 id = "dr_25",
@@ -279,6 +319,7 @@ object DefaultPresets {
                 y1 = 0.935f,
                 durationMs = 45,
                 delayAfterMs = 1200,
+                sectorId = DefaultSectors.EXP_CLAIM_ALL,
             ),
             MacroStep(
                 id = "dr_26",
@@ -288,6 +329,7 @@ object DefaultPresets {
                 y1 = 0.870f,
                 durationMs = 45,
                 delayAfterMs = 1050,
+                sectorId = DefaultSectors.EXP_REPEAT,
             ),
             MacroStep(
                 id = "dr_27",
@@ -297,6 +339,7 @@ object DefaultPresets {
                 y1 = 0.065f,
                 durationMs = 45,
                 delayAfterMs = 2300,
+                sectorId = DefaultSectors.UI_CLOSE,
             ),
 
             // 7. Claim Battle Pass daily EXP
@@ -308,6 +351,7 @@ object DefaultPresets {
                 y1 = 0.065f,
                 durationMs = 45,
                 delayAfterMs = 1500,
+                sectorId = DefaultSectors.HUD_BP,
             ),
             MacroStep(
                 id = "dr_29",
@@ -317,24 +361,27 @@ object DefaultPresets {
                 y1 = 0.305f,
                 durationMs = 45,
                 delayAfterMs = 900,
+                sectorId = DefaultSectors.BP_TAB_TASKS,
             ),
             MacroStep(
                 id = "dr_30",
                 label = "Собрать все очки БП",
                 type = StepType.TAP,
-                x1 = 0.865f,
-                y1 = 0.945f,
+                x1 = 0.860f,
+                y1 = 0.930f,
                 durationMs = 45,
                 delayAfterMs = 2350,
+                sectorId = DefaultSectors.UI_PRIMARY_BTN,
             ),
             MacroStep(
                 id = "dr_31",
                 label = "Закрыть БП",
                 type = StepType.TAP,
-                x1 = 0.915f,
+                x1 = 0.920f,
                 y1 = 0.065f,
                 durationMs = 45,
                 delayAfterMs = 500,
+                sectorId = DefaultSectors.UI_CLOSE,
             ),
         ),
     )

@@ -20,6 +20,7 @@ import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.SectorStore
 import io.github.d3tal.luxin.dialogskip.macro.StepType
 import io.github.d3tal.luxin.dialogskip.overlay.OverlayService
 import io.github.d3tal.luxin.dialogskip.settings.ModulePrefs
@@ -179,6 +180,7 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         instance = this
         _connected.value = true
         prefs = ModulePrefs(applicationContext)
+        SectorStore.ensureLoaded(applicationContext)
         MacroStore.ensureLoaded(applicationContext)
 
         val caps = serviceInfo?.capabilities ?: 0
@@ -403,7 +405,8 @@ class DialogSkipAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun executeMacroStep(step: MacroStep, stepNumber: Int, totalSteps: Int) {
+    private suspend fun executeMacroStep(rawStep: MacroStep, stepNumber: Int, totalSteps: Int) {
+        val step = rawStep.resolveWithSectors { SectorStore.getSector(it) }
         val repeats = step.repeatCount.coerceIn(1, 50)
         for (rep in 1..repeats) {
             val screen = ScreenMetricsHelper.getScreenMetrics(this)
@@ -416,7 +419,11 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 StepType.TAP -> {
                     val (x, y) = screen.toTapPoint(step.x1, step.y1)
                     val dur = step.durationMs.coerceIn(15, 250).toLong()
-                    DiagnosticLogStore.log("MACRO", "Step $stepNumber/$totalSteps TAP (${x.toInt()},${y.toInt()}) ${dur}ms (${step.label})")
+                    DiagnosticLogStore.log(
+                        "MACRO",
+                        "Step $stepNumber/$totalSteps TAP (${x.toInt()},${y.toInt()}) ${dur}ms " +
+                            "${step.sectorId?.let { "[$it] " } ?: ""}(${step.label})",
+                    )
                     dispatchPathGestureAwait(
                         path = Path().apply { moveTo(x, y) },
                         durationMs = dur,
@@ -431,6 +438,26 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                     } else {
                         dispatchSingleHold(x, y, dur)
                     }
+                }
+                StepType.PINCH -> {
+                    val (cx, cy) = screen.toTapPoint(step.x1, step.y1)
+                    val dur = step.durationMs.coerceIn(120, 4_000).toLong()
+                    val startHalf = (step.x2.coerceIn(0.03f, 0.35f) * screen.width).coerceAtLeast(32f)
+                    val endHalf = (step.y2.coerceIn(0.03f, 0.42f) * screen.width).coerceAtLeast(32f)
+                    DiagnosticLogStore.log(
+                        "MACRO",
+                        "Step $stepNumber/$totalSteps PINCH center=(${cx.toInt()},${cy.toInt()}) " +
+                            "span=${startHalf.toInt()}->${endHalf.toInt()}px ${dur}ms (${step.label})",
+                    )
+                    dispatchPinchAwait(
+                        cx = cx,
+                        cy = cy,
+                        startHalfSpanPx = startHalf,
+                        endHalfSpanPx = endHalf,
+                        durationMs = dur,
+                        screenWidth = screen.width,
+                        screenHeight = screen.height,
+                    )
                 }
                 StepType.SWIPE -> {
                     val (x1, y1) = screen.toTapPoint(step.x1, step.y1)
@@ -457,6 +484,53 @@ class DialogSkipAccessibilityService : AccessibilityService() {
                 delay(step.delayAfterMs.toLong())
             }
         }
+    }
+
+    /**
+     * Dispatches a true 2-finger simultaneous diagonal pinch (expand to zoom in, shrink to zoom out)
+     * centered at ([cx], [cy]). Works independently of phone aspect ratio, notch inset, or slider UI.
+     */
+    private suspend fun dispatchPinchAwait(
+        cx: Float,
+        cy: Float,
+        startHalfSpanPx: Float,
+        endHalfSpanPx: Float,
+        durationMs: Long,
+        screenWidth: Int,
+        screenHeight: Int,
+    ): Boolean {
+        val margin = 20f
+        val maxX = (screenWidth - margin).coerceAtLeast(margin + 1f)
+        val maxY = (screenHeight - margin).coerceAtLeast(margin + 1f)
+        // Diagonal 30-deg vector stays well clear of side UI bars and top/bottom panels
+        val cosA = 0.866f
+        val sinA = 0.500f
+
+        val f1x0 = (cx - startHalfSpanPx * cosA).coerceIn(margin, maxX)
+        val f1y0 = (cy - startHalfSpanPx * sinA).coerceIn(margin, maxY)
+        val f1x1 = (cx - endHalfSpanPx * cosA).coerceIn(margin, maxX)
+        val f1y1 = (cy - endHalfSpanPx * sinA).coerceIn(margin, maxY)
+
+        val f2x0 = (cx + startHalfSpanPx * cosA).coerceIn(margin, maxX)
+        val f2y0 = (cy + startHalfSpanPx * sinA).coerceIn(margin, maxY)
+        val f2x1 = (cx + endHalfSpanPx * cosA).coerceIn(margin, maxX)
+        val f2y1 = (cy + endHalfSpanPx * sinA).coerceIn(margin, maxY)
+
+        val path1 = Path().apply {
+            moveTo(f1x0, f1y0)
+            lineTo(f1x1, f1y1)
+        }
+        val path2 = Path().apply {
+            moveTo(f2x0, f2y0)
+            lineTo(f2x1, f2y1)
+        }
+        val stroke1 = GestureDescription.StrokeDescription(path1, 0L, durationMs, false)
+        val stroke2 = GestureDescription.StrokeDescription(path2, 0L, durationMs, false)
+        val gesture = GestureDescription.Builder()
+            .addStroke(stroke1)
+            .addStroke(stroke2)
+            .build()
+        return dispatchGestureAwait(gesture, durationMs)
     }
 
     private suspend fun dispatchPathGestureAwait(path: Path, durationMs: Long): Boolean {
@@ -855,6 +929,67 @@ class DialogSkipAccessibilityService : AccessibilityService() {
             return CaptureOutcome.Failed("${t.javaClass.simpleName}: ${t.message}")
         } finally {
             runCatching { hwBuffer.close() }
+        }
+    }
+
+    /**
+     * Captures a single software ARGB_8888 screenshot for in-game sector auto-calibration.
+     * Caller owns and must recycle the returned [Bitmap] once analysis finishes.
+     */
+    fun captureBitmapForCalibration(onResult: (bitmap: Bitmap?, error: String?) -> Unit) {
+        scope.launch {
+            if (!refreshScreenshotCapability()) {
+                onResult(null, "Нет доступа к скриншоту (перевключите «Luxin Tap» в Спец. возможностях)")
+                return@launch
+            }
+            val result = withTimeoutOrNull(2500L) {
+                suspendCancellableCoroutine<Pair<Bitmap?, String?>> { cont ->
+                    try {
+                        takeScreenshot(
+                            Display.DEFAULT_DISPLAY,
+                            visionExecutor,
+                            object : TakeScreenshotCallback {
+                                override fun onSuccess(screenshot: ScreenshotResult) {
+                                    val hwBuffer = screenshot.hardwareBuffer
+                                    val pair = try {
+                                        val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                                        if (wrapped == null) {
+                                            null to "Не удалось получить изображение экрана"
+                                        } else {
+                                            try {
+                                                val copy = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                                if (copy != null) copy to null else null to "Ошибка копирования кадра"
+                                            } finally {
+                                                wrapped.recycle()
+                                            }
+                                        }
+                                    } catch (t: Throwable) {
+                                        null to (t.message ?: t.javaClass.simpleName)
+                                    } finally {
+                                        runCatching { hwBuffer.close() }
+                                    }
+                                    if (cont.isActive) cont.resume(pair)
+                                }
+
+                                override fun onFailure(errorCode: Int) {
+                                    val msg = when (errorCode) {
+                                        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "Подождите 1 секунду и повторите"
+                                        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> {
+                                            _canTakeScreenshot.value = false
+                                            "Перевключите «Luxin Tap» в Спец. возможностях"
+                                        }
+                                        else -> "Ошибка скриншота ($errorCode)"
+                                    }
+                                    if (cont.isActive) cont.resume(null to msg)
+                                }
+                            },
+                        )
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resume(null to (t.message ?: t.javaClass.simpleName))
+                    }
+                }
+            } ?: (null to "Таймаут захвата экрана")
+            onResult(result.first, result.second)
         }
     }
 

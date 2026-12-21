@@ -53,6 +53,8 @@ import io.github.d3tal.luxin.dialogskip.macro.MacroPreset
 import io.github.d3tal.luxin.dialogskip.macro.MacroProgress
 import io.github.d3tal.luxin.dialogskip.macro.MacroStep
 import io.github.d3tal.luxin.dialogskip.macro.MacroStore
+import io.github.d3tal.luxin.dialogskip.macro.ScreenSector
+import io.github.d3tal.luxin.dialogskip.macro.SectorStore
 import io.github.d3tal.luxin.dialogskip.macro.StepType
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -62,12 +64,15 @@ import kotlin.math.roundToInt
 fun PresetsTabContent(
     presets: List<MacroPreset>,
     selectedPresetId: String?,
+    sectors: List<ScreenSector>,
     a11yConnected: Boolean,
     overlayPermGranted: Boolean,
     macroProgress: MacroProgress?,
     onRunPreset: (MacroPreset) -> Unit,
     onStopPreset: () -> Unit,
     onLaunchStepPicker: (presetId: String, isSwipe: Boolean) -> Unit,
+    onLaunchSectorMarkup: () -> Unit,
+    onAutoAdaptSectors: () -> Unit,
     onCopyPresetJson: (MacroPreset) -> Unit,
     onImportPresetJson: () -> Unit,
 ) {
@@ -118,6 +123,31 @@ fun PresetsTabContent(
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Стоп")
+                    }
+                }
+            }
+        }
+
+        // Screen Sectors Calibration Card (works across different phones!)
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val calibratedCount = sectors.count { it.calibrated }
+                Text("Разметка секторов", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Подстраивает зоны нажатий, джойстик и зум под экран вашего телефона. Настроено: $calibratedCount из ${sectors.size}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onLaunchSectorMarkup,
+                        enabled = overlayPermGranted,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Разметка в игре")
+                    }
+                    OutlinedButton(onClick = onAutoAdaptSectors) {
+                        Text("Авто-подгон")
                     }
                 }
             }
@@ -357,6 +387,16 @@ private fun PresetEditorView(
                 editingStep = step
             }) { Text("+ Удерж.") }
             OutlinedButton(onClick = {
+                val step = MacroStep(
+                    label = "Зум #${preset.steps.size + 1}",
+                    type = StepType.PINCH,
+                    x1 = 0.50f, y1 = 0.50f, x2 = 0.065f, y2 = 0.250f,
+                    durationMs = 420, delayAfterMs = 550,
+                )
+                onUpdatePreset(preset.copy(steps = preset.steps + step))
+                editingStep = step
+            }) { Text("+ Зум") }
+            OutlinedButton(onClick = {
                 val step = MacroStep(label = "Пауза", type = StepType.WAIT, durationMs = 1500, delayAfterMs = 0)
                 onUpdatePreset(preset.copy(steps = preset.steps + step))
                 editingStep = step
@@ -384,6 +424,7 @@ private fun PresetEditorView(
                         val typeTitle = when (step.type) {
                             StepType.TAP -> if (step.repeatCount > 1) "Тап ×${step.repeatCount}" else "Тап"
                             StepType.HOLD -> "Удержание"
+                            StepType.PINCH -> if (step.repeatCount > 1) "Зум ×${step.repeatCount}" else "Зум (2 пальца)"
                             StepType.SWIPE -> when {
                                 step.extraSegments.isNotEmpty() || step.overlayTaps.isNotEmpty() -> "Маршрут"
                                 step.holdEndMs > 0 -> "Свайп+удерж."
@@ -395,12 +436,24 @@ private fun PresetEditorView(
                             "${idx + 1}. ${step.label.ifBlank { typeTitle }}",
                             style = MaterialTheme.typography.bodyMedium,
                         )
+                        val sectorName = step.sectorId?.let { SectorStore.getSector(it)?.name }
                         val desc = when (step.type) {
                             StepType.WAIT -> "${step.durationMs} мс"
-                            StepType.TAP -> "$typeTitle (${(step.x1 * 100).roundToInt()}%, ${(step.y1 * 100).roundToInt()}%) · пауза ${step.delayAfterMs} мс"
+                            StepType.TAP -> buildString {
+                                append(typeTitle)
+                                if (sectorName != null) append(" · [$sectorName]")
+                                else append(" (${(step.x1 * 100).roundToInt()}%, ${(step.y1 * 100).roundToInt()}%)")
+                                append(" · пауза ${step.delayAfterMs} мс")
+                            }
                             StepType.HOLD -> "${step.durationMs} мс (${(step.x1 * 100).roundToInt()}%, ${(step.y1 * 100).roundToInt()}%) · пауза ${step.delayAfterMs} мс"
+                            StepType.PINCH -> buildString {
+                                append(typeTitle)
+                                if (sectorName != null) append(" · [$sectorName]")
+                                append(" · ${step.durationMs} мс · пауза ${step.delayAfterMs} мс")
+                            }
                             StepType.SWIPE -> buildString {
-                                append("(${(step.x1 * 100).roundToInt()}%,${(step.y1 * 100).roundToInt()}%)→(${(step.x2 * 100).roundToInt()}%,${(step.y2 * 100).roundToInt()}%)")
+                                if (sectorName != null) append("[$sectorName] ")
+                                else append("(${(step.x1 * 100).roundToInt()}%,${(step.y1 * 100).roundToInt()}%)→(${(step.x2 * 100).roundToInt()}%,${(step.y2 * 100).roundToInt()}%)")
                                 if (step.extraSegments.isNotEmpty()) {
                                     append(" · всего ${step.totalGestureDurationMs()} мс")
                                 } else if (step.holdEndMs > 0) {
@@ -478,6 +531,7 @@ private fun StepEditDialog(
     var holdEndMs by remember(step.id) { mutableIntStateOf(step.holdEndMs) }
     var delayAfterMs by remember(step.id) { mutableIntStateOf(step.delayAfterMs) }
     var repeatCount by remember(step.id) { mutableIntStateOf(step.repeatCount) }
+    var sectorId by remember(step.id) { mutableStateOf(step.sectorId) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -499,6 +553,7 @@ private fun StepEditDialog(
                         StepType.TAP to "Тап",
                         StepType.HOLD to "Удерж.",
                         StepType.SWIPE to "Свайп",
+                        StepType.PINCH to "Зум",
                         StepType.WAIT to "Пауза",
                     ).forEach { (t, title) ->
                         FilterChip(
@@ -507,12 +562,42 @@ private fun StepEditDialog(
                                 type = t
                                 if (t == StepType.WAIT && durationMs < 200) durationMs = 1000
                                 if (t == StepType.SWIPE && durationMs < 80) durationMs = 250
+                                if (t == StepType.PINCH) {
+                                    if (durationMs < 200) durationMs = 420
+                                    if (x2 > 0.30f || y2 <= x2) {
+                                        x2 = 0.065f
+                                        y2 = 0.250f
+                                    }
+                                }
                                 if (t == StepType.HOLD && durationMs < 200) durationMs = 800
                                 if (t == StepType.TAP && durationMs > 200) durationMs = 40
                             },
                             label = { Text(title) },
                         )
                     }
+                }
+
+                if (sectorId != null && type != StepType.WAIT) {
+                    val linkedName = SectorStore.getSector(sectorId)?.name ?: sectorId!!
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Сектор: $linkedName",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        TextButton(onClick = { sectorId = null }) {
+                            Text("Отвязать")
+                        }
+                    }
+                }
+
+                if (type == StepType.PINCH) {
+                    Text("Размах зума: ${(x2 * 100).roundToInt()}% → ${(y2 * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                    Slider(value = y2.coerceIn(0.10f, 0.38f), onValueChange = { y2 = it }, valueRange = 0.10f..0.38f)
                 }
 
                 if (type != StepType.WAIT) {
@@ -534,7 +619,7 @@ private fun StepEditDialog(
                     )
                 }
 
-                if (type == StepType.HOLD || type == StepType.SWIPE || type == StepType.WAIT) {
+                if (type == StepType.HOLD || type == StepType.SWIPE || type == StepType.PINCH || type == StepType.WAIT) {
                     val maxDur = if (type == StepType.WAIT) 15_000f else 10_000f
                     Text("Длительность: $durationMs мс", style = MaterialTheme.typography.bodySmall)
                     Slider(
@@ -575,6 +660,7 @@ private fun StepEditDialog(
                         holdEndMs = if (type == StepType.SWIPE) holdEndMs else 0,
                         delayAfterMs = if (type == StepType.WAIT) 0 else delayAfterMs,
                         repeatCount = if (type == StepType.WAIT) 1 else repeatCount,
+                        sectorId = if (type == StepType.WAIT) null else sectorId,
                     ),
                 )
             }) { Text("Сохранить") }
